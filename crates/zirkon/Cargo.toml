@@ -1,0 +1,13 @@
+[package]
+name = "zirkon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zirkon-core.workspace = true
+zirkon-gguf.workspace = true
+
+[[bin]]
+name = "bwmeas"
+path = "src/bin/bwmeas.rs"
