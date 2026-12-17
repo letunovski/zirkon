@@ -414,3 +414,247 @@ pub fn prof_report() {
     }
 }
 
+pub fn kda_step(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    n_head: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) {
+    kda_step_range(state, q, k, v, g, beta, n_head, head_dim, out, 0, n_head)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kda_step_range(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    n_head: usize,
+    head_dim: usize,
+    out: &mut [f32],
+    h0: usize,
+    h1: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && head_dim % 16 == 0 && head_dim <= 256 {
+        unsafe {
+            kda_step_avx2_range(state, q, k, v, g, beta, n_head, head_dim, out, h0, h1);
+        }
+        return;
+    }
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    for h in h0..h1 {
+        let s = &mut state[h * head_dim * head_dim..(h + 1) * head_dim * head_dim];
+        let qv = &q[h * head_dim..(h + 1) * head_dim];
+        let kv = &k[h * head_dim..(h + 1) * head_dim];
+        let vv = &v[h * head_dim..(h + 1) * head_dim];
+        let gv = &g[h * head_dim..(h + 1) * head_dim];
+        let b = beta[h];
+
+        for i in 0..head_dim {
+            let d = gv[i].exp();
+            if d != 1.0 {
+                for j in 0..head_dim {
+                    s[j * head_dim + i] *= d;
+                }
+            }
+        }
+
+        let mut err = vec![0f32; head_dim];
+        for j in 0..head_dim {
+            let row = &s[j * head_dim..(j + 1) * head_dim];
+            let mut sum = 0f32;
+            for i in 0..head_dim {
+                sum += row[i] * kv[i];
+            }
+            err[j] = (vv[j] - sum) * b;
+        }
+        for j in 0..head_dim {
+            let e = err[j];
+            if e != 0.0 {
+                let row = &mut s[j * head_dim..(j + 1) * head_dim];
+                for i in 0..head_dim {
+                    row[i] += e * kv[i];
+                }
+            }
+        }
+
+        let o = &mut out[h * head_dim..(h + 1) * head_dim];
+        for j in 0..head_dim {
+            let row = &s[j * head_dim..(j + 1) * head_dim];
+            let mut sum = 0f32;
+            for i in 0..head_dim {
+                sum += row[i] * qv[i];
+            }
+            o[j] = sum * scale;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kda_step_threaded(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    n_head: usize,
+    head_dim: usize,
+    out: &mut [f32],
+    threads: usize,
+) {
+    if threads <= 1 || n_head < 4 {
+        kda_step(state, q, k, v, g, beta, n_head, head_dim, out);
+        return;
+    }
+    let hd = head_dim;
+    let per_state = hd * hd;
+    let per_io = hd;
+
+    let state_ptr = state.as_mut_ptr() as usize;
+    let out_ptr = out.as_mut_ptr() as usize;
+    let (q, k, v, g, beta) = (q, k, v, g, beta);
+    crate::pool::parallel_for(n_head, (per_state * 4 * 2) / 4, move |h0, h1| {
+
+        let full_state = unsafe {
+            std::slice::from_raw_parts_mut(state_ptr as *mut f32, n_head * per_state)
+        };
+        let full_out = unsafe {
+            std::slice::from_raw_parts_mut(out_ptr as *mut f32, n_head * per_io)
+        };
+        kda_step_range(full_state, q, k, v, g, beta, n_head, hd, full_out, h0, h1);
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn kda_step_avx2_range(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    n_head: usize,
+    head_dim: usize,
+    out: &mut [f32],
+    h0: usize,
+    h1: usize,
+) {
+    use std::arch::x86_64::*;
+    let _ = n_head;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let hd = head_dim;
+    for h in h0..h1 {
+        let s = state[h * hd * hd..(h + 1) * hd * hd].as_mut_ptr();
+        let qv = q[h * hd..(h + 1) * hd].as_ptr();
+        let kv = k[h * hd..(h + 1) * hd].as_ptr();
+        let vv = v[h * hd..(h + 1) * hd].as_ptr();
+        let gv = &g[h * hd..(h + 1) * hd];
+        let b = *beta.get(h).unwrap_or(&0.0);
+
+        let mut decay = [0f32; 256];
+        for i in 0..hd {
+            decay[i] = gv[i].exp();
+        }
+
+        let mut err = [0f32; 256];
+        for j in 0..hd {
+            let row = s.add(j * hd);
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = acc0;
+            let mut i = 0usize;
+            while i + 16 <= hd {
+                let d0 = _mm256_loadu_ps(decay.as_ptr().add(i));
+                let d1 = _mm256_loadu_ps(decay.as_ptr().add(i + 8));
+                let r0 = _mm256_mul_ps(_mm256_loadu_ps(row.add(i)), d0);
+                let r1 = _mm256_mul_ps(_mm256_loadu_ps(row.add(i + 8)), d1);
+                _mm256_storeu_ps(row.add(i), r0);
+                _mm256_storeu_ps(row.add(i + 8), r1);
+                acc0 = _mm256_fmadd_ps(r0, _mm256_loadu_ps(kv.add(i)), acc0);
+                acc1 = _mm256_fmadd_ps(r1, _mm256_loadu_ps(kv.add(i + 8)), acc1);
+                i += 16;
+            }
+            while i < hd {
+
+                let rn = *row.add(i) * decay[i];
+                *row.add(i) = rn;
+                let mut tmp = [0f32; 8];
+                _mm256_storeu_ps(tmp.as_mut_ptr(), acc0);
+                acc0 = _mm256_set1_ps(tmp.iter().sum::<f32>() + rn * *kv.add(i));
+                i += 1;
+            }
+            let acc = _mm256_add_ps(acc0, acc1);
+            let mut tmp = [0f32; 8];
+            _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+            let dot: f32 = tmp.iter().sum();
+            err[j] = (*vv.add(j) - dot) * b;
+        }
+
+        let op = out[h * hd..(h + 1) * hd].as_mut_ptr();
+        for j in 0..hd {
+            let row = s.add(j * hd);
+            let e = _mm256_set1_ps(err[j]);
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = acc0;
+            let mut i = 0usize;
+            while i + 16 <= hd {
+                let r0 = _mm256_fmadd_ps(e, _mm256_loadu_ps(kv.add(i)), _mm256_loadu_ps(row.add(i)));
+                let r1 = _mm256_fmadd_ps(e, _mm256_loadu_ps(kv.add(i + 8)), _mm256_loadu_ps(row.add(i + 8)));
+                _mm256_storeu_ps(row.add(i), r0);
+                _mm256_storeu_ps(row.add(i + 8), r1);
+                acc0 = _mm256_fmadd_ps(r0, _mm256_loadu_ps(qv.add(i)), acc0);
+                acc1 = _mm256_fmadd_ps(r1, _mm256_loadu_ps(qv.add(i + 8)), acc1);
+                i += 16;
+            }
+            let acc = _mm256_add_ps(acc0, acc1);
+            let mut tmp = [0f32; 8];
+            _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+            let dot: f32 = tmp.iter().sum();
+            *op.add(j) = dot * scale;
+        }
+    }
+}
+
+pub fn conv1d_step(state: &mut [f32], x: &[f32], weight: &[f32], d_conv: usize) -> Vec<f32> {
+    let d_inner = x.len();
+    let n_hist = d_conv - 1;
+
+    let mut out = vec![0f32; d_inner];
+    for c in 0..d_inner {
+        let mut acc = weight[c * d_conv + (d_conv - 1)] * x[c];
+        for t in 0..n_hist {
+            acc += weight[c * d_conv + t] * state[c * n_hist + t];
+        }
+        out[c] = silu(acc);
+    }
+
+    for c in 0..d_inner {
+        for t in 0..n_hist - 1 {
+            state[c * n_hist + t] = state[c * n_hist + t + 1];
+        }
+        state[c * n_hist + n_hist - 1] = x[c];
+    }
+    out
+}
+
+pub fn l2_norm_head(x: &mut [f32], head_dim: usize, eps: f32) {
+    for h in 0..x.len() / head_dim {
+        let v = &mut x[h * head_dim..(h + 1) * head_dim];
+        let ss: f32 = v.iter().map(|a| a * a).sum();
+        let inv = 1.0 / (ss + eps).sqrt();
+        for a in v.iter_mut() {
+            *a *= inv;
+        }
+    }
+}
+
+pub fn type_supported(ty: GgmlType) -> bool {
