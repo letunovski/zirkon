@@ -1455,3 +1455,1036 @@ fn moe_ffn(&self, x: &[f32], il: usize, threads: usize) -> Vec<f32> {
     }
 
     fn dsa_step(&self, x: &[f32], il: usize, dsa: &mut [DsaCache], threads: usize) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let nh = cfg.mla_head;
+        let qk = cfg.qk_dim;
+        let latent = cfg.kv_lora;
+        let vd = cfg.v_dim;
+
+        let qa = self.mm(&format!("blk.{il}.attn_q_a.weight"), x, cfg.q_lora, cfg.n_embd, threads);
+        let qa_norm = self.f32w(&format!("blk.{il}.attn_q_a_norm.weight"));
+        let qr = rms_norm(&qa, &qa_norm, cfg.rms_eps);
+        let q_full = self.mm(&format!("blk.{il}.attn_q_b.weight"), &qr, nh * qk, cfg.q_lora, threads);
+
+        let kv = self.mm(&format!("blk.{il}.attn_kv_a_mqa.weight"), x, latent, cfg.n_embd, threads);
+        let kv_norm = self.f32w(&format!("blk.{il}.attn_kv_a_norm.weight"));
+        let kvl = rms_norm(&kv, &kv_norm, cfg.rms_eps);
+
+        let cache = &mut dsa[il];
+        cache.latents.push(kvl);
+
+        let idx_d = cfg.idx_dim;
+        let idx_h = cfg.idx_head;
+        let iq = self.mm(&format!("blk.{il}.indexer.attn_q_b.weight"), &qr, idx_d * idx_h, cfg.q_lora, threads);
+        let ik_raw = self.mm(&format!("blk.{il}.indexer.attn_k.weight"), x, idx_d, cfg.n_embd, threads);
+        let kn_w = self.f32w(&format!("blk.{il}.indexer.k_norm.weight"));
+        let kn_b = self.f32w(&format!("blk.{il}.indexer.k_norm.bias"));
+        let ik = layer_norm(&ik_raw, &kn_w, &kn_b, cfg.norm_eps);
+        let ig = self.mm(&format!("blk.{il}.indexer_compressor_gate.weight"), x, idx_d, cfg.n_embd, threads);
+        cache.ik.push(ik);
+        cache.ig.push(ig);
+
+        let pos = cache.ik.len() - 1;
+        let kpool = cfg.kpool;
+        if (pos + 1) % kpool == 0 {
+
+            let ape = self.f32w(&format!("blk.{il}.indexer_compressor_ape.weight"));
+            let mut pooled = vec![0f32; idx_d];
+
+            for c in 0..idx_d {
+                let mut lg = [0f32; 8];
+                for t in 0..kpool {
+
+                    lg[t] = cache.ig[pos + 1 - kpool + t][c] + ape[c + t * idx_d];
+                }
+                let mx = lg[..kpool].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0f32;
+                for t in 0..kpool {
+                    lg[t] = (lg[t] - mx).exp();
+                    sum += lg[t];
+                }
+                for t in 0..kpool {
+                    pooled[c] += (lg[t] / sum) * cache.ik[pos + 1 - kpool + t][c];
+                }
+            }
+            cache.pooled.push(pooled);
+        }
+
+        let mut w = self.mm(&format!("blk.{il}.indexer.proj.weight"), x, idx_h, cfg.n_embd, threads);
+        let wscale = 1.0 / ((idx_d * idx_h) as f32).sqrt();
+        for v in w.iter_mut() {
+            *v *= wscale;
+        }
+        let n_pool = cache.pooled.len();
+        let n_top = cfg.top_k / kpool;
+        let scores: Vec<f32> = if n_pool > 0 {
+            let mut sc = Vec::with_capacity(n_pool);
+            for pooled in cache.pooled.iter() {
+                let mut acc = 0f32;
+                for h in 0..idx_h {
+                    let qh = &iq[h * idx_d..(h + 1) * idx_d];
+                    let mut dot = 0f32;
+                    for i in 0..idx_d {
+                        dot += qh[i] * pooled[i];
+                    }
+                    acc += dot.max(0.0) * w[h];
+                }
+                sc.push(acc);
+            }
+            sc
+        } else {
+            Vec::new()
+        };
+
+        let mut selected: Vec<bool>;
+        let n_pos = cache.latents.len();
+        if n_pool <= n_top {
+
+            selected = vec![true; n_pos];
+        } else {
+            selected = vec![false; n_pos];
+            let mut order: Vec<usize> = (0..n_pool).collect();
+            order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap());
+            for &p in order.iter().take(n_top) {
+                for t in 0..kpool {
+                    let pp = p * kpool + t;
+                    if pp < n_pos {
+                        selected[pp] = true;
+                    }
+                }
+            }
+        }
+
+        let tail_start = n_pool * kpool;
+        for pp in tail_start..n_pos {
+            selected[pp] = true;
+        }
+
+        let scale = 1.0 / (qk as f32).sqrt();
+        let mut conc = vec![0f32; nh * vd];
+        for h in 0..nh {
+            let q_abs = self.mm_head(
+                &format!("blk.{il}.attn_k_b.weight"),
+                h,
+                &q_full[h * qk..(h + 1) * qk],
+                latent,
+                qk,
+                threads,
+            );
+            let mut idxs: Vec<usize> = Vec::with_capacity(n_pos);
+            let mut scores_a = Vec::with_capacity(n_pos);
+            for (p, lat) in cache.latents.iter().enumerate() {
+                if !selected[p] {
+                    continue;
+                }
+                let mut sc = 0f32;
+                for i in 0..latent {
+                    sc += q_abs[i] * lat[i];
+                }
+                idxs.push(p);
+                scores_a.push(sc * scale);
+            }
+            crate::ops::softmax(&mut scores_a);
+            let mut olat = vec![0f32; latent];
+            for (si, &p) in idxs.iter().enumerate() {
+                let wgt = scores_a[si];
+                let lat = &cache.latents[p];
+                for i in 0..latent {
+                    olat[i] += wgt * lat[i];
+                }
+            }
+            let vexp = self.mm_head(&format!("blk.{il}.attn_v_b.weight"), h, &olat, vd, latent, threads);
+            conc[h * vd..(h + 1) * vd].copy_from_slice(&vexp);
+        }
+
+        self.mm(&format!("blk.{il}.attn_output.weight"), &conc, cfg.n_embd, nh * vd, threads)
+    }
+
+    fn dsa_attn_dense(&self, x: &[f32], il: usize, cache: &mut DsaCache, threads: usize) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let nh = cfg.mla_head;
+        let qk = cfg.qk_dim;
+        let latent = cfg.kv_lora;
+        let vd = cfg.v_dim;
+
+        let qa = self.mm(&format!("blk.{il}.attn_q_a.weight"), x, cfg.q_lora, cfg.n_embd, threads);
+        let qa_norm = self.f32w(&format!("blk.{il}.attn_q_a_norm.weight"));
+        let qr = rms_norm(&qa, &qa_norm, cfg.rms_eps);
+        let q_full = self.mm(&format!("blk.{il}.attn_q_b.weight"), &qr, nh * qk, cfg.q_lora, threads);
+
+        let kv = self.mm(&format!("blk.{il}.attn_kv_a_mqa.weight"), x, latent, cfg.n_embd, threads);
+        let kv_norm = self.f32w(&format!("blk.{il}.attn_kv_a_norm.weight"));
+        let kvl = rms_norm(&kv, &kv_norm, cfg.rms_eps);
+        cache.latents.push(kvl);
+
+        let scale = 1.0 / (qk as f32).sqrt();
+        let mut conc = vec![0f32; nh * vd];
+        for h in 0..nh {
+            let q_abs = self.mm_head(
+                &format!("blk.{il}.attn_k_b.weight"),
+                h,
+                &q_full[h * qk..(h + 1) * qk],
+                latent,
+                qk,
+                threads,
+            );
+            let mut scores_a: Vec<f32> = cache
+                .latents
+                .iter()
+                .map(|lat| q_abs.iter().zip(lat).map(|(a, b)| a * b).sum::<f32>() * scale)
+                .collect();
+            crate::ops::softmax(&mut scores_a);
+            let mut olat = vec![0f32; latent];
+            for (wgt, lat) in scores_a.iter().zip(cache.latents.iter()) {
+                for i in 0..latent {
+                    olat[i] += wgt * lat[i];
+                }
+            }
+            let vexp = self.mm_head(&format!("blk.{il}.attn_v_b.weight"), h, &olat, vd, latent, threads);
+            conc[h * vd..(h + 1) * vd].copy_from_slice(&vexp);
+        }
+        self.mm(&format!("blk.{il}.attn_output.weight"), &conc, cfg.n_embd, nh * vd, threads)
+    }
+
+    pub fn mtp_step(&self, tok: u32, h: &[f32], cache: &mut DsaCache, threads: usize) -> (Vec<f32>, Vec<f32>) {
+        let cfg = &self.cfg;
+        let il = cfg.n_layer;
+        let embd = self.embed(tok);
+        let en_w = self.f32w(&format!("blk.{il}.nextn.enorm.weight"));
+        let hn_w = self.f32w(&format!("blk.{il}.nextn.hnorm.weight"));
+        let e_norm = rms_norm(&embd, &en_w, cfg.rms_eps);
+        let h_norm = rms_norm(h, &hn_w, cfg.rms_eps);
+        let mut cat = Vec::with_capacity(2 * cfg.n_embd);
+        cat.extend_from_slice(&e_norm);
+        cat.extend_from_slice(&h_norm);
+        let mut cur = self.mm(&format!("blk.{il}.nextn.eh_proj.weight"), &cat, cfg.n_embd, 2 * cfg.n_embd, threads);
+        let inp_sa = cur.clone();
+
+        let an_w = self.f32w(&format!("blk.{il}.attn_norm.weight"));
+        let xin = rms_norm(&cur, &an_w, cfg.rms_eps);
+        cur = self.dsa_attn_dense(&xin, il, cache, threads);
+
+        let ffn_inp: Vec<f32> = cur.iter().zip(&inp_sa).map(|(a, b)| a + b).collect();
+        let fn_w = self.f32w(&format!("blk.{il}.ffn_norm.weight"));
+        let xin = rms_norm(&ffn_inp, &fn_w, cfg.rms_eps);
+        let ffn_out = self.moe_ffn(&xin, il, threads);
+        let mut cur2: Vec<f32> = ffn_out.iter().zip(&ffn_inp).map(|(a, b)| a + b).collect();
+
+        let shn = self.f32w(&format!("blk.{il}.nextn.shared_head_norm.weight"));
+        cur2 = rms_norm(&cur2, &shn, cfg.rms_eps);
+        let h_next = cur2.clone();
+        let logits = self.mm("output.weight", &cur2, cfg.vocab, cfg.n_embd, threads);
+        (logits, h_next)
+    }
+
+    pub fn mtp_cache_feed(&self, tok: u32, h: &[f32], cache: &mut DsaCache, threads: usize) {
+        let cfg = &self.cfg;
+        let il = cfg.n_layer;
+        let embd = self.embed(tok);
+        let en_w = self.f32w(&format!("blk.{il}.nextn.enorm.weight"));
+        let hn_w = self.f32w(&format!("blk.{il}.nextn.hnorm.weight"));
+        let e_norm = rms_norm(&embd, &en_w, cfg.rms_eps);
+        let h_norm = rms_norm(h, &hn_w, cfg.rms_eps);
+        let mut cat = Vec::with_capacity(2 * cfg.n_embd);
+        cat.extend_from_slice(&e_norm);
+        cat.extend_from_slice(&h_norm);
+        let cur = self.mm(&format!("blk.{il}.nextn.eh_proj.weight"), &cat, cfg.n_embd, 2 * cfg.n_embd, threads);
+        let an_w = self.f32w(&format!("blk.{il}.attn_norm.weight"));
+        let xin = rms_norm(&cur, &an_w, cfg.rms_eps);
+        let kv = self.mm(&format!("blk.{il}.attn_kv_a_mqa.weight"), &xin, cfg.kv_lora, cfg.n_embd, threads);
+        let kv_norm = self.f32w(&format!("blk.{il}.attn_kv_a_norm.weight"));
+        cache.latents.push(rms_norm(&kv, &kv_norm, cfg.rms_eps));
+    }
+
+}
+
+impl<'a> Glm<'a> {
+
+    fn mm_batch(&self, name: &str, xs: &[&[f32]], rows: usize, cols: usize) -> Vec<Vec<f32>> {
+        let t = self.tinfo(name);
+        let raw = self.store.raw(t).unwrap();
+        self.mm_batch_raw(raw, t.ty, xs, rows, cols)
+    }
+
+    fn mm_batch_fused_multi(&self, specs: &[(&str, usize, &[&[f32]], usize)]) -> Vec<Vec<Vec<f32>>> {
+
+        let mut metas: Vec<(usize, zirkon_gguf::GgmlType, usize, usize, bool, Vec<Vec<u8>>, Vec<Vec<u8>>)> = Vec::new();
+        for (name, rows, xs, cols) in specs {
+            let t = self.tinfo(name);
+            let raw = self.store.raw(t).unwrap();
+            let (bs, ts) = t.ty.block_shape().unwrap();
+            let q8k = matches!(t.ty, zirkon_gguf::GgmlType::Iq3Xxs | zirkon_gguf::GgmlType::Iq2S | zirkon_gguf::GgmlType::Iq3S | zirkon_gguf::GgmlType::Q5K | zirkon_gguf::GgmlType::Iq2Xxs | zirkon_gguf::GgmlType::Q4K | zirkon_gguf::GgmlType::Q6K | zirkon_gguf::GgmlType::Iq4Xs | zirkon_gguf::GgmlType::Q2K);
+            let q8k_len = cols / 256 * 292;
+            let q80_len = cols / 32 * 34;
+            let mut y8ks = Vec::new();
+            let mut y80s = Vec::new();
+            for x in xs.iter() {
+                let mut a = vec![0u8; q8k_len];
+                let mut b = vec![0u8; q80_len];
+                crate::simd::quantize_q8_k(x, &mut a);
+                crate::simd::quantize_q8_0(x, &mut b);
+                y8ks.push(a);
+                y80s.push(b);
+            }
+            metas.push((raw.as_ptr() as usize, t.ty, *rows, cols / bs * ts, q8k, y8ks, y80s));
+        }
+        let mut outs: Vec<Vec<Vec<f32>>> = specs.iter().map(|(_, rows, _, _)| (0..specs[0].2.len()).map(|_| vec![0f32; *rows]).collect()).collect();
+
+        let k = metas[0].5.len();
+        let mut items: Vec<(usize, usize)> = Vec::new();
+        for (ti, m) in metas.iter().enumerate() {
+            for r in 0..m.2 {
+                items.push((ti, r));
+            }
+        }
+        let mp = metas.as_ptr() as usize;
+        let op = outs.as_mut_ptr() as usize;
+        let ip = items.as_ptr() as usize;
+        crate::pool::parallel_for(items.len(), 2048 * k.max(1), move |s0, s1| {
+            for ii in s0..s1 {
+                let (ti, r) = unsafe { *(ip as *const (usize, usize)).add(ii) };
+                let m = unsafe { &*(mp as *const (usize, zirkon_gguf::GgmlType, usize, usize, bool, Vec<Vec<u8>>, Vec<Vec<u8>>)).add(ti) };
+                let (rawp, ty, rows, row_bytes, q8k, y8ks, y80s) = m;
+                let _ = rows;
+                let cols = if *q8k { y8ks[0].len() / 292 * 256 } else { y80s[0].len() / 34 * 32 };
+                let rb = unsafe { std::slice::from_raw_parts((rawp + r * row_bytes) as *const u8, *row_bytes) };
+                let outv = unsafe { &mut *(op as *mut Vec<Vec<f32>>).add(ti) };
+                if *q8k {
+                    let mut u0 = 0;
+                    while u0 < k {
+                        let g = (k - u0).min(4);
+                        let mut yus: [&[u8]; 4] = [&[]; 4];
+                        for gi in 0..g {
+                            yus[gi] = &y8ks[u0 + gi][..];
+                        }
+                        let mut buf = [0f32; 4];
+                        crate::model::row_dot_shared(*ty, rb, cols, &yus[..g], &mut buf[..g]);
+                        for gi in 0..g {
+                            let outl = unsafe { &mut *(outv.as_mut_ptr()).add(u0 + gi) };
+                            unsafe { *(outl.as_mut_ptr() as *mut f32).add(r) = buf[gi] };
+                        }
+                        u0 += g;
+                    }
+                } else {
+                    match ty {
+                        zirkon_gguf::GgmlType::Q8_0 => {
+                            let mut u0 = 0;
+                            while u0 < k {
+                                let g = (k - u0).min(4);
+                                macro_rules! grpq {
+                                    ($b:expr) => {{
+                                        let mut yr: [&[u8]; $b] = [&[]; $b];
+                                        for gi in 0..$b {
+                                            yr[gi] = &y80s[u0 + gi][..];
+                                        }
+                                        let mut o = [0f32; $b];
+                                        unsafe { crate::simd::vec_dot_q8_0_q8_batchn::<$b>(rb, &yr, cols, &mut o) };
+                                        for gi in 0..$b {
+                                            let outl = unsafe { &mut *(outv.as_mut_ptr()).add(u0 + gi) };
+                                            unsafe { *(outl.as_mut_ptr() as *mut f32).add(r) = o[gi] };
+                                        }
+                                    }};
+                                }
+                                match g {
+                                    1 => grpq!(1),
+                                    2 => grpq!(2),
+                                    3 => grpq!(3),
+                                    _ => grpq!(4),
+                                }
+                                u0 += g;
+                            }
+                        }
+                        zirkon_gguf::GgmlType::Iq4Nl => {
+                            let mut u0 = 0;
+                            while u0 < k {
+                                if k - u0 >= 4 {
+                                    let yr: [&[u8]; 4] = [&y80s[u0], &y80s[u0 + 1], &y80s[u0 + 2], &y80s[u0 + 3]];
+                                    let mut o = [0f32; 4];
+                                    unsafe { crate::simd::vec_dot_iq4nl_q8_0_batch4(rb, &yr, cols, &mut o) };
+                                    for gi in 0..4 {
+                                        let outl = unsafe { &mut *(outv.as_mut_ptr()).add(u0 + gi) };
+                                        unsafe { *(outl.as_mut_ptr() as *mut f32).add(r) = o[gi] };
+                                    }
+                                    u0 += 4;
+                                } else {
+                                    let v = unsafe { crate::simd::vec_dot_iq4nl_q8_0(rb, &y80s[u0], cols) };
+                                    let outl = unsafe { &mut *(outv.as_mut_ptr()).add(u0) };
+                                    unsafe { *(outl.as_mut_ptr() as *mut f32).add(r) = v };
+                                    u0 += 1;
+                                }
+                            }
+                        }
+                        other => panic!("fused_multi: unsupported type {other:?}"),
+                    }
+                }
+            }
+        });
+        outs
+    }
+
+    fn mm_batch_fused(&self, specs: &[(&str, usize)], xs: &[&[f32]], cols: usize) -> Vec<Vec<Vec<f32>>> {
+        let k = xs.len();
+        let q8k_len = cols / 256 * 292;
+        let q80_len = cols / 32 * 34;
+        let mut y8k = vec![0u8; k * q8k_len];
+        let mut y80 = vec![0u8; k * q80_len];
+        for i in 0..k {
+            crate::simd::quantize_q8_k(xs[i], &mut y8k[i * q8k_len..(i + 1) * q8k_len]);
+            crate::simd::quantize_q8_0(xs[i], &mut y80[i * q80_len..(i + 1) * q80_len]);
+        }
+        let mut metas: Vec<(usize, zirkon_gguf::GgmlType, usize, usize, bool)> = Vec::new();
+        let mut raws: Vec<&[u8]> = Vec::new();
+        for (name, rows) in specs {
+            let t = self.tinfo(name);
+            let raw = self.store.raw(t).unwrap();
+            let (bs, ts) = t.ty.block_shape().unwrap();
+            let q8k = matches!(t.ty, zirkon_gguf::GgmlType::Iq3Xxs | zirkon_gguf::GgmlType::Iq2S | zirkon_gguf::GgmlType::Iq3S | zirkon_gguf::GgmlType::Q5K | zirkon_gguf::GgmlType::Iq2Xxs | zirkon_gguf::GgmlType::Q4K | zirkon_gguf::GgmlType::Q6K | zirkon_gguf::GgmlType::Iq4Xs | zirkon_gguf::GgmlType::Q2K);
+            raws.push(raw);
+            metas.push((raw.as_ptr() as usize, t.ty, *rows, cols / bs * ts, q8k));
+        }
+        let mut outs: Vec<Vec<Vec<f32>>> = specs.iter().map(|(_, rows)| (0..k).map(|_| vec![0f32; *rows]).collect()).collect();
+
+        let mut items: Vec<(usize, usize)> = Vec::new();
+        for (ti, m) in metas.iter().enumerate() {
+            for r in 0..m.2 {
+                items.push((ti, r));
+            }
+        }
+        let mp = metas.as_ptr() as usize;
+        let ykp = y8k.as_ptr() as usize;
+        let y0p = y80.as_ptr() as usize;
+        let op = outs.as_mut_ptr() as usize;
+        let ip = items.as_ptr() as usize;
+        crate::pool::parallel_for(items.len(), cols * 2 * k.max(1), move |s0, s1| {
+            for ii in s0..s1 {
+                let (ti, r) = unsafe { *(ip as *const (usize, usize)).add(ii) };
+                let m = unsafe { &*(mp as *const (usize, zirkon_gguf::GgmlType, usize, usize, bool)).add(ti) };
+                let (rawp, ty, rows, row_bytes, q8k) = *m;
+                let _ = rows;
+                let rb = unsafe { std::slice::from_raw_parts((rawp + r * row_bytes) as *const u8, row_bytes) };
+                let outv = unsafe { &mut *(op as *mut Vec<Vec<f32>>).add(ti) };
+                if q8k {
+
+                    let mut u0 = 0;
+                    while u0 < k {
+                        let g = (k - u0).min(4);
+                        let mut yus: [&[u8]; 4] = [&[]; 4];
+                        for gi in 0..g {
+                            yus[gi] = unsafe { std::slice::from_raw_parts((ykp + (u0 + gi) * q8k_len) as *const u8, q8k_len) };
+                        }
+                        let mut buf = [0f32; 4];
+                        crate::model::row_dot_shared(ty, rb, cols, &yus[..g], &mut buf[..g]);
+                        for gi in 0..g {
+                            let outl = unsafe { &mut *(outv.as_mut_ptr()).add(u0 + gi) };
+                            unsafe { *(outl.as_mut_ptr() as *mut f32).add(r) = buf[gi] };
+                        }
+                        u0 += g;
+                    }
+                } else {
+                    match ty {
+                        zirkon_gguf::GgmlType::Q8_0 => {
+
+                            let mut u0 = 0;
+                            while u0 < k {
+                                let g = (k - u0).min(4);
+                                macro_rules! grpq {
+                                    ($b:expr) => {{
+                                        let mut yr: [&[u8]; $b] = [&[]; $b];
+                                        for gi in 0..$b {
+                                            yr[gi] = unsafe { std::slice::from_raw_parts((y0p + (u0 + gi) * q80_len) as *const u8, q80_len) };
+                                        }
+                                        let mut o = [0f32; $b];
+                                        unsafe { crate::simd::vec_dot_q8_0_q8_batchn::<$b>(rb, &yr, cols, &mut o) };
+                                        for gi in 0..$b {
+                                            let outl = unsafe { &mut *(outv.as_mut_ptr()).add(u0 + gi) };
+                                            unsafe { *(outl.as_mut_ptr() as *mut f32).add(r) = o[gi] };
+                                        }
+                                    }};
+                                }
+                                match g {
+                                    1 => grpq!(1),
+                                    2 => grpq!(2),
+                                    3 => grpq!(3),
+                                    _ => grpq!(4),
+                                }
+                                u0 += g;
+                            }
+                        }
+                        zirkon_gguf::GgmlType::Iq4Nl => {
+                            let mut u0 = 0;
+                            while u0 < k {
+                                if k - u0 >= 4 {
+                                    let yr: [&[u8]; 4] = [
+                                        unsafe { std::slice::from_raw_parts((y0p + u0 * q80_len) as *const u8, q80_len) },
+                                        unsafe { std::slice::from_raw_parts((y0p + (u0 + 1) * q80_len) as *const u8, q80_len) },
+                                        unsafe { std::slice::from_raw_parts((y0p + (u0 + 2) * q80_len) as *const u8, q80_len) },
+                                        unsafe { std::slice::from_raw_parts((y0p + (u0 + 3) * q80_len) as *const u8, q80_len) },
+                                    ];
+                                    let mut o = [0f32; 4];
+                                    unsafe { crate::simd::vec_dot_iq4nl_q8_0_batch4(rb, &yr, cols, &mut o) };
+                                    for gi in 0..4 {
+                                        let outl = unsafe { &mut *(outv.as_mut_ptr()).add(u0 + gi) };
+                                        unsafe { *(outl.as_mut_ptr() as *mut f32).add(r) = o[gi] };
+                                    }
+                                    u0 += 4;
+                                } else {
+                                    let y8 = unsafe { std::slice::from_raw_parts((y0p + u0 * q80_len) as *const u8, q80_len) };
+                                    let v = unsafe { crate::simd::vec_dot_iq4nl_q8_0(rb, y8, cols) };
+                                    let outl = unsafe { &mut *(outv.as_mut_ptr()).add(u0) };
+                                    unsafe { *(outl.as_mut_ptr() as *mut f32).add(r) = v };
+                                    u0 += 1;
+                                }
+                            }
+                        }
+                        other => panic!("fused: unsupported type {other:?}"),
+                    }
+                }
+            }
+        });
+        outs
+    }
+
+    fn mm_batch_raw(&self, raw: &[u8], ty: zirkon_gguf::GgmlType, xs: &[&[f32]], rows: usize, cols: usize) -> Vec<Vec<f32>> {
+
+        let k = xs.len();
+        match k {
+            1 => {
+                let x1: [&[f32]; 1] = [xs[0]];
+                let mut outs: Vec<Vec<f32>> = vec![vec![0f32; rows]];
+                let mut oarr: [&mut [f32]; 1] = [&mut outs[0]];
+                crate::model::matvec_rows_batchn::<1>(raw, ty, rows, cols, &x1, &mut oarr);
+                outs
+            }
+            2 => {
+                let x2: [&[f32]; 2] = [xs[0], xs[1]];
+                let mut outs: Vec<Vec<f32>> = vec![vec![0f32; rows], vec![0f32; rows]];
+                let (oa, ob) = outs.split_at_mut(1);
+                let mut oarr: [&mut [f32]; 2] = [&mut oa[0], &mut ob[0]];
+                crate::model::matvec_rows_batchn::<2>(raw, ty, rows, cols, &x2, &mut oarr);
+                outs
+            }
+            3 => {
+                let x3: [&[f32]; 3] = [xs[0], xs[1], xs[2]];
+                let mut outs: Vec<Vec<f32>> = vec![vec![0f32; rows], vec![0f32; rows], vec![0f32; rows]];
+                let (oa, rest) = outs.split_at_mut(1);
+                let (ob, oc) = rest.split_at_mut(1);
+                let mut oarr: [&mut [f32]; 3] = [&mut oa[0], &mut ob[0], &mut oc[0]];
+                crate::model::matvec_rows_batchn::<3>(raw, ty, rows, cols, &x3, &mut oarr);
+                outs
+            }
+            5 => {
+                let x5: [&[f32]; 5] = [xs[0], xs[1], xs[2], xs[3], xs[4]];
+                let mut outs: Vec<Vec<f32>> = (0..5).map(|_| vec![0f32; rows]).collect();
+                {
+                    let (oa, rest) = outs.split_at_mut(1);
+                    let (ob, rest) = rest.split_at_mut(1);
+                    let (oc, rest) = rest.split_at_mut(1);
+                    let (od, oe) = rest.split_at_mut(1);
+                    let mut oarr: [&mut [f32]; 5] = [&mut oa[0], &mut ob[0], &mut oc[0], &mut od[0], &mut oe[0]];
+                    crate::model::matvec_rows_batchn::<5>(raw, ty, rows, cols, &x5, &mut oarr);
+                }
+                outs
+            }
+            9..=16 => {
+
+                let mut xa: Vec<&[f32]> = xs.to_vec();
+                while xa.len() < 16 {
+                    xa.push(xs[k - 1]);
+                }
+                let x16: [&[f32]; 16] = xa[..16].try_into().unwrap();
+                let mut outs: Vec<Vec<f32>> = (0..16).map(|_| vec![0f32; rows]).collect();
+                {
+                    let ovec: Vec<&mut [f32]> = outs.iter_mut().map(|o| &mut o[..]).collect();
+                    let mut oarr: [&mut [f32]; 16] = ovec.try_into().unwrap();
+                    crate::model::matvec_rows_batchn::<16>(raw, ty, rows, cols, &x16, &mut oarr);
+                }
+                outs.truncate(k);
+                outs
+            }
+            17..=32 => {
+                let mut xa: Vec<&[f32]> = xs.to_vec();
+                while xa.len() < 32 {
+                    xa.push(xs[k - 1]);
+                }
+                let x32: [&[f32]; 32] = xa[..32].try_into().unwrap();
+                let mut outs: Vec<Vec<f32>> = (0..32).map(|_| vec![0f32; rows]).collect();
+                {
+                    let ovec: Vec<&mut [f32]> = outs.iter_mut().map(|o| &mut o[..]).collect();
+                    let mut oarr: [&mut [f32]; 32] = ovec.try_into().unwrap();
+                    crate::model::matvec_rows_batchn::<32>(raw, ty, rows, cols, &x32, &mut oarr);
+                }
+                outs.truncate(k);
+                outs
+            }
+            6 | 7 | 8 => {
+
+                let mut xarr2: Vec<&[f32]> = xs.to_vec();
+                while xarr2.len() < 8 {
+                    xarr2.push(xs[k - 1]);
+                }
+                let x8: [&[f32]; 8] = [xarr2[0], xarr2[1], xarr2[2], xarr2[3], xarr2[4], xarr2[5], xarr2[6], xarr2[7]];
+                let mut outs: Vec<Vec<f32>> = (0..8).map(|_| vec![0f32; rows]).collect();
+                {
+                    let ovec: Vec<&mut [f32]> = outs.iter_mut().map(|o| &mut o[..]).collect();
+                    let mut oarr: [&mut [f32]; 8] = ovec.try_into().unwrap();
+                    crate::model::matvec_rows_batchn::<8>(raw, ty, rows, cols, &x8, &mut oarr);
+                }
+                outs.truncate(k);
+                outs
+            }
+            _ => {
+                let x4: [&[f32]; 4] = [xs[0], xs[1], xs[2], xs[3]];
+                let mut outs: Vec<Vec<f32>> = (0..4).map(|_| vec![0f32; rows]).collect();
+                {
+                    let (oa, rest) = outs.split_at_mut(1);
+                    let (ob, rest) = rest.split_at_mut(1);
+                    let (oc, od) = rest.split_at_mut(1);
+                    let mut oarr: [&mut [f32]; 4] = [&mut oa[0], &mut ob[0], &mut oc[0], &mut od[0]];
+                    crate::model::matvec_rows_batchn::<4>(raw, ty, rows, cols, &x4, &mut oarr);
+                }
+                outs.truncate(k);
+                outs
+            }
+        }
+    }
+
+    fn iq2st_tensor(&self, nm: &str) -> Option<&'static [u8]> {
+        static CACHE: std::sync::OnceLock<std::collections::HashMap<String, &'static [u8]>> = std::sync::OnceLock::new();
+        static STORE_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        STORE_PTR.store(self.store as *const _ as usize, std::sync::atomic::Ordering::Relaxed);
+        CFG_NLAYER.store(self.cfg.n_layer, std::sync::atomic::Ordering::Relaxed);
+        let m = CACHE.get_or_init(|| {
+            let store = unsafe { &*(STORE_PTR.load(std::sync::atomic::Ordering::Relaxed) as *const crate::store::WeightStore) };
+            let nl = self_cfg_nlayer();
+            let t0 = std::time::Instant::now();
+            let mut jobs = Vec::new();
+            let kinds = ["ffn_down_exps.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight"];
+            for il in 0..nl {
+                for kind in kinds {
+                    let n = format!("blk.{il}.{kind}");
+                    if let Some(t) = store.get(&n) {
+                        let ok = match t.ty {
+                            zirkon_gguf::GgmlType::Iq2S => true,
+                            zirkon_gguf::GgmlType::Iq2Xxs => std::env::var("ZK_NO_IQ2XT").is_err(),
+                            _ => false,
+                        };
+                        if ok {
+                            jobs.push((n, t.clone()));
+                        }
+                    }
+                }
+            }
+
+            let prio = |n: &str| -> usize {
+                if n.contains("down") { 0 } else if n.contains("up") { 1 } else { 2 }
+            };
+            jobs.sort_by_key(|(n, _)| prio(n));
+            let budget: usize = std::env::var("ZK_IQ2ST_MAX_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if budget > 0 {
+                let mut acc = 0usize;
+                jobs.retain(|(_, t)| {
+                    let cols = t.dims[0] as usize;
+                    let src_blk = if t.ty == zirkon_gguf::GgmlType::Iq2S { 82usize } else { 66usize };
+                    let rows_total = 1;
+                    let _ = rows_total;
+                    let elems: usize = t.dims.iter().map(|&d| d as usize).product();
+                    let rows = elems / cols;
+                    let bytes = rows * (cols / 256 * crate::iq2dot::IQ2ST_BLK);
+                    if acc + bytes / 1 < budget * (1usize << 30) {
+                        acc += bytes;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                eprintln!("iq2st budget {}GB -> {} tensors (~{}GB)", budget, jobs.len(), acc / (1usize << 30));
+            }
+            let dir = std::env::var("ZK_IQ2ST_DIR").unwrap_or_else(|_| "/tmp/iq2stcache".to_string());
+            std::fs::create_dir_all(&dir).ok();
+            let mut out: std::collections::HashMap<String, &'static [u8]> = std::collections::HashMap::new();
+            let mut pending = Vec::new();
+            for (n, t) in &jobs {
+                let cols = t.dims[0] as usize;
+                let src_blk = if t.ty == zirkon_gguf::GgmlType::Iq2S { 82usize } else { 66usize };
+                let rows_total = store.raw(t).expect("expert raw").len() / (cols / 256 * src_blk);
+                let want = rows_total * (cols / 256 * crate::iq2dot::IQ2ST_BLK);
+                let path = format!("{}/{}.iq2st", dir, n.replace('.', "_"));
+                let mut hit = false;
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if meta.len() as usize == want {
+                        if let Some(sl) = (if std::env::var("ZK_HUGE_CACHE").is_ok() { mmap_file_ro_huge(&path) } else { mmap_file_ro(&path) }) {
+                            out.insert(n.clone(), sl);
+                            hit = true;
+                        }
+                    }
+                }
+                if !hit {
+                    pending.push((n.clone(), t.clone(), path));
+                }
+            }
+            for (n, t, path) in pending {
+                let raw = store.raw(&t).expect("expert tensor raw");
+                let cols = t.dims[0] as usize;
+                let src_blk = if t.ty == zirkon_gguf::GgmlType::Iq2S { 82usize } else { 66usize };
+                let rb_src = cols / 256 * src_blk;
+                let rb_dst = cols / 256 * crate::iq2dot::IQ2ST_BLK;
+                let rows_total = raw.len() / rb_src;
+                let mut dst = vec![0u8; rows_total * rb_dst];
+                let sp = raw.as_ptr() as usize;
+                let dp = dst.as_mut_ptr() as usize;
+                let is2s = t.ty == zirkon_gguf::GgmlType::Iq2S;
+                crate::pool::parallel_for(rows_total, rb_src, move |s0, s1| {
+                    for r in s0..s1 {
+                        let s = unsafe { std::slice::from_raw_parts((sp + r * rb_src) as *const u8, rb_src) };
+                        let d = unsafe { std::slice::from_raw_parts_mut((dp as *mut u8).add(r * rb_dst), rb_dst) };
+                        if is2s {
+                            crate::iq2dot::transcode_iq2s_row(s, d, cols);
+                        } else {
+                            crate::iq2dot::transcode_iq2xxs_row(s, d, cols);
+                        }
+                    }
+                });
+                let tmp = format!("{}.tmp{}", path, std::process::id());
+                if std::fs::write(&tmp, &dst).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+                drop(dst);
+                if let Some(sl) = (if std::env::var("ZK_HUGE_CACHE").is_ok() { mmap_file_ro_huge(&path) } else { mmap_file_ro(&path) }) {
+                    out.insert(n, sl);
+                }
+            }
+            eprintln!("iq2st cache: {} tensors ready in {:.1}s", out.len(), t0.elapsed().as_secs_f64());
+            out
+        });
+        m.get(nm).copied()
+    }
+
+    fn iq2st_down(&self, il: usize) -> Option<&'static [u8]> {
+        self.iq2st_tensor(&format!("blk.{il}.ffn_down_exps.weight"))
+    }
+
+    fn moe_experts_wide(
+        &self,
+        union: &[usize],
+        sel_per: &[(Vec<usize>, Vec<f32>)],
+        xs: &[Vec<f32>],
+        outs: &mut [Vec<f32>],
+        il: usize,
+        lim: f32,
+        threads: usize,
+    ) {
+        let cfg = &self.cfg;
+        let n_ff = cfg.expert_ff;
+        let k_batch = xs.len();
+        let nu = union.len();
+        let gate_nm = format!("blk.{il}.ffn_gate_exps.weight");
+        let up_nm = format!("blk.{il}.ffn_up_exps.weight");
+        let down_nm = format!("blk.{il}.ffn_down_exps.weight");
+        let gt = self.tinfo(&gate_nm);
+        let ut = self.tinfo(&up_nm);
+        let dt = self.tinfo(&down_nm);
+        let graw_full = self.store.raw(gt).unwrap();
+        let uraw_full = self.store.raw(ut).unwrap();
+        let draw_full = self.store.raw(dt).unwrap();
+        let cols_g = gt.dims[0] as usize;
+        let (bsg, tsg) = gt.ty.block_shape().unwrap();
+        let row_bytes_g = cols_g / bsg * tsg;
+        let per_g = n_ff * row_bytes_g;
+        let rows_d = dt.dims[1] as usize;
+        let cols_d = dt.dims[0] as usize;
+        let (_, tsd) = dt.ty.block_shape().unwrap();
+        let row_bytes_d = cols_d / bsg * tsd;
+        let per_d = rows_d * row_bytes_d;
+        let users_per: Vec<Vec<usize>> = union
+            .iter()
+            .map(|&e| (0..k_batch).filter(|&i| sel_per[i].0.contains(&e)).collect())
+            .collect();
+        let y8x_len = cols_g / 256 * 292;
+        let mut y8x = vec![0u8; k_batch * y8x_len];
+        for i in 0..k_batch {
+            crate::simd::quantize_q8_k(&xs[i], &mut y8x[i * y8x_len..(i + 1) * y8x_len]);
+        }
+        let mut hidden = vec![0f32; nu * k_batch * n_ff];
+        let nchunk1 = ((threads * 3) / nu.max(1)).max(1).min(8);
+        let rows_per1 = (n_ff + nchunk1 - 1) / nchunk1;
+        let items1 = nu * nchunk1;
+        let hptr = hidden.as_mut_ptr() as usize;
+        let y8xp = y8x.as_ptr() as usize;
+        let gtr = self.iq2st_tensor(&gate_nm);
+        let utr = self.iq2st_tensor(&up_nm);
+        let use_tr = gtr.is_some() && utr.is_some() && std::env::var("ZK_NO_IQ2ST").is_err();
+        let row_bytes_g = if use_tr { cols_g / 256 * crate::iq2dot::IQ2ST_BLK } else { row_bytes_g };
+        let per_g = n_ff * row_bytes_g;
+        {
+            let graw = if use_tr { gtr.unwrap().as_ptr() as usize } else { graw_full.as_ptr() as usize };
+            let uraw = if use_tr { utr.unwrap().as_ptr() as usize } else { uraw_full.as_ptr() as usize };
+            let users_ref = &users_per;
+            let union_ref = union;
+            let y8xlen = y8x_len;
+            crate::pool::parallel_for(items1, rows_per1 * 2048, move |s0, s1| {
+                for item in s0..s1 {
+                    let upos = item / nchunk1;
+                    let ch = item % nchunk1;
+                    let r0 = ch * rows_per1;
+                    let r1 = (r0 + rows_per1).min(n_ff);
+                    if r0 >= n_ff {
+                        continue;
+                    }
+                    let e = union_ref[upos];
+                    let gbase = (graw + e * per_g) as *const u8;
+                    let ubase = (uraw + e * per_g) as *const u8;
+                    let users1 = &users_ref[upos];
+                    if !use_tr && users1.len() > 1 && matches!(gt.ty, zirkon_gguf::GgmlType::Iq2Xxs | zirkon_gguf::GgmlType::Iq3Xxs | zirkon_gguf::GgmlType::Q4K | zirkon_gguf::GgmlType::Q5K | zirkon_gguf::GgmlType::Q6K) {
+
+                        let y8us: Vec<&[u8]> = users1
+                            .iter()
+                            .map(|&u| unsafe { std::slice::from_raw_parts((y8xp + u * y8xlen) as *const u8, y8xlen) })
+                            .collect();
+                        let mut gbuf = vec![0f32; users1.len()];
+                        let mut ubuf = vec![0f32; users1.len()];
+                        for r in r0..r1 {
+                            let gr = unsafe { std::slice::from_raw_parts(gbase.add(r * row_bytes_g), row_bytes_g) };
+                            let ur = unsafe { std::slice::from_raw_parts(ubase.add(r * row_bytes_g), row_bytes_g) };
+                            crate::model::row_dot_shared(gt.ty, gr, cols_g, &y8us, &mut gbuf);
+                            crate::model::row_dot_shared(ut.ty, ur, cols_g, &y8us, &mut ubuf);
+                            for (ui, &u) in users1.iter().enumerate() {
+                                let hid = unsafe {
+                                    std::slice::from_raw_parts_mut((hptr as *mut f32).add((upos * k_batch + u) * n_ff), n_ff)
+                                };
+                                hid[r] = swiglu_clamp(gbuf[ui], ubuf[ui], lim);
+                            }
+                        }
+                    } else if use_tr && users1.len() > 1 && users1.len() <= 8 {
+
+                        let y8ptrs: Vec<*const u8> = users1
+                            .iter()
+                            .map(|&u| (y8xp + u * y8xlen) as *const u8)
+                            .collect();
+                        let mut gbuf = vec![0f32; users1.len()];
+                        let mut ubuf = vec![0f32; users1.len()];
+                        for r in r0..r1 {
+                            if r + 2 < r1 {
+                                rowpf(unsafe { gbase.add((r + 2) * row_bytes_g) });
+                                rowpf(unsafe { ubase.add((r + 2) * row_bytes_g) });
+                            }
+                            let gr = unsafe { std::slice::from_raw_parts(gbase.add(r * row_bytes_g), row_bytes_g) };
+                            let ur = unsafe { std::slice::from_raw_parts(ubase.add(r * row_bytes_g), row_bytes_g) };
+                            unsafe {
+                                crate::iq2dot::vec_dot_iq2st_q8k_vbmi_batchn(gr, &y8ptrs, cols_g, &mut gbuf);
+                                crate::iq2dot::vec_dot_iq2st_q8k_vbmi_batchn(ur, &y8ptrs, cols_g, &mut ubuf);
+                            }
+                            for (ui, &u) in users1.iter().enumerate() {
+                                let hid = unsafe {
+                                    std::slice::from_raw_parts_mut((hptr as *mut f32).add((upos * k_batch + u) * n_ff), n_ff)
+                                };
+                                hid[r] = swiglu_clamp(gbuf[ui], ubuf[ui], lim);
+                            }
+                        }
+                    } else {
+                    for &u in &users_ref[upos] {
+                        let y8 = unsafe {
+                            std::slice::from_raw_parts((y8xp + u * y8xlen) as *const u8, y8xlen)
+                        };
+                        let hid = unsafe {
+                            std::slice::from_raw_parts_mut((hptr as *mut f32).add((upos * k_batch + u) * n_ff), n_ff)
+                        };
+                        for r in r0..r1 {
+                            if r + 2 < r1 {
+                                rowpf(unsafe { gbase.add((r + 2) * row_bytes_g) });
+                                rowpf(unsafe { ubase.add((r + 2) * row_bytes_g) });
+                            }
+                            let gr = unsafe { std::slice::from_raw_parts(gbase.add(r * row_bytes_g), row_bytes_g) };
+                            let ur = unsafe { std::slice::from_raw_parts(ubase.add(r * row_bytes_g), row_bytes_g) };
+                            let (g, uu) = if use_tr {
+                                unsafe {
+                                    (crate::iq2dot::vec_dot_iq2st_q8k_vbmi(gr, y8, cols_g),
+                                     crate::iq2dot::vec_dot_iq2st_q8k_vbmi(ur, y8, cols_g))
+                                }
+                            } else {
+                                (crate::simd::matvec_row_fast(gt.ty, gr, cols_g, y8),
+                                 crate::simd::matvec_row_fast(ut.ty, ur, cols_g, y8))
+                            };
+                            hid[r] = swiglu_clamp(g, uu, lim);
+                        }
+                    }
+                    }
+                }
+            });
+        }
+        let y8h_len = n_ff / 256 * 292;
+        let mut y8h = vec![0u8; nu * k_batch * y8h_len];
+        {
+            let hqp = y8h.as_mut_ptr() as usize;
+            let hp = hidden.as_ptr() as usize;
+            let users_ref = &users_per;
+            crate::pool::parallel_for(nu * k_batch, y8h_len.max(1), move |s0, s1| {
+                for idx in s0..s1 {
+                    let upos = idx / k_batch;
+                    let u = idx % k_batch;
+                    if !users_ref[upos].contains(&u) {
+                        continue;
+                    }
+                    let src = unsafe {
+                        std::slice::from_raw_parts((hp as *const f32).add((upos * k_batch + u) * n_ff), n_ff)
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((hqp as *mut u8).add((upos * k_batch + u) * y8h_len), y8h_len)
+                    };
+                    crate::simd::quantize_q8_k(src, dst);
+                }
+            });
+        }
+        let n_embd = cfg.n_embd;
+        let mut partials = vec![0f32; nu * k_batch * n_embd];
+        let nchunk2 = ((threads * 3) / nu.max(1)).max(1).min(8);
+        let rows_per2 = (n_embd + nchunk2 - 1) / nchunk2;
+        let items2 = nu * nchunk2;
+        let pptr = partials.as_mut_ptr() as usize;
+        let iq2st = if dt.ty == zirkon_gguf::GgmlType::Iq2S && std::env::var("ZK_NO_IQ2ST").is_err() {
+            self.iq2st_down(il)
+        } else {
+            None
+        };
+        let row_bytes_d = if iq2st.is_some() { cols_d / 256 * crate::iq2dot::IQ2ST_BLK } else { row_bytes_d };
+        let per_d = rows_d * row_bytes_d;
+        {
+            let draw = iq2st.map(|b| b.as_ptr() as usize).unwrap_or(draw_full.as_ptr() as usize);
+            let y8hp = y8h.as_ptr() as usize;
+            let users_ref = &users_per;
+            let union_ref = union;
+            crate::pool::parallel_for(items2, rows_per2 * 1024, move |s0, s1| {
+                for item in s0..s1 {
+                    let upos = item / nchunk2;
+                    let ch = item % nchunk2;
+                    let r0 = ch * rows_per2;
+                    let r1 = (r0 + rows_per2).min(n_embd);
+                    if r0 >= n_embd {
+                        continue;
+                    }
+                    let e = union_ref[upos];
+                    let dbase = (draw + e * per_d) as *const u8;
+                    let users2 = &users_ref[upos];
+                    if iq2st.is_some() && users2.len() > 1 {
+
+                        let yptrs: Vec<usize> = users2
+                            .iter()
+                            .map(|&u| (y8hp + (upos * k_batch + u) * y8h_len) as usize)
+                            .collect();
+                        let pbs: Vec<usize> = users2
+                            .iter()
+                            .map(|&u| (pptr + (upos * k_batch + u) * n_embd * 4) as usize)
+                            .collect();
+                        let nu2 = users2.len();
+                        let has_vbmi = crate::iq2dot::has_vbmi_iq2();
+
+                        let mut groups: Vec<Vec<*const u8>> = Vec::new();
+                        {
+                            let mut u0 = 0;
+                            while u0 < nu2 {
+                                let g = (nu2 - u0).min(8);
+                                groups.push((0..g).map(|gi| yptrs[u0 + gi] as *const u8).collect());
+                                u0 += g;
+                            }
+                        }
+                        for r in r0..r1 {
+                            if r + 2 < r1 {
+                                rowpf(unsafe { dbase.add((r + 2) * row_bytes_d) });
+                            }
+                            let dr = unsafe { std::slice::from_raw_parts(dbase.add(r * row_bytes_d), row_bytes_d) };
+                            let mut u0 = 0;
+                            for yg in &groups {
+                                let g = yg.len();
+                                let mut obuf = [0f32; 8];
+                                if has_vbmi {
+                                    unsafe { crate::iq2dot::vec_dot_iq2st_q8k_vbmi_batchn(dr, &yg, cols_d, &mut obuf[..g]) };
+                                } else {
+                                    for (gi, yp) in yg.iter().enumerate() {
+                                        let y8 = unsafe { std::slice::from_raw_parts(*yp, y8h_len) };
+                                        obuf[gi] = unsafe { crate::iq2dot::vec_dot_iq2st_q8k_vbmi(dr, y8, cols_d) };
+                                    }
+                                }
+                                for gi in 0..g {
+                                    unsafe { *(pbs[u0 + gi] as *mut f32).add(r) = obuf[gi] };
+                                }
+                                u0 += g;
+                            }
+                        }
+                    } else if users2.len() > 1 && matches!(dt.ty, zirkon_gguf::GgmlType::Iq2Xxs | zirkon_gguf::GgmlType::Iq3Xxs | zirkon_gguf::GgmlType::Q4K | zirkon_gguf::GgmlType::Q5K | zirkon_gguf::GgmlType::Q6K) {
+                        let y8us: Vec<&[u8]> = users2
+                            .iter()
+                            .map(|&u| unsafe {
+                                std::slice::from_raw_parts((y8hp + (upos * k_batch + u) * y8h_len) as *const u8, y8h_len)
+                            })
+                            .collect();
+                        let mut dbuf = vec![0f32; users2.len()];
+                        for r in r0..r1 {
+                            let dr = unsafe { std::slice::from_raw_parts(dbase.add(r * row_bytes_d), row_bytes_d) };
+                            crate::model::row_dot_shared(dt.ty, dr, cols_d, &y8us, &mut dbuf);
+                            for (ui, &u) in users2.iter().enumerate() {
+                                let pb = unsafe {
+                                    std::slice::from_raw_parts_mut((pptr as *mut f32).add((upos * k_batch + u) * n_embd), n_embd)
+                                };
+                                pb[r] = dbuf[ui];
+                            }
+                        }
+                    } else {
+                    for &u in &users_ref[upos] {
+                        let y8 = unsafe {
+                            std::slice::from_raw_parts((y8hp + (upos * k_batch + u) * y8h_len) as *const u8, y8h_len)
+                        };
+                        let pb = unsafe {
+                            std::slice::from_raw_parts_mut((pptr as *mut f32).add((upos * k_batch + u) * n_embd), n_embd)
+                        };
+                        for r in r0..r1 {
+                            let dr = unsafe { std::slice::from_raw_parts(dbase.add(r * row_bytes_d), row_bytes_d) };
+                            pb[r] = if iq2st.is_some() {
+                                unsafe { crate::iq2dot::vec_dot_iq2st_q8k_vbmi(dr, y8, cols_d) }
+                            } else {
+                                crate::simd::matvec_row_fast(dt.ty, dr, cols_d, y8)
+                            };
+                        }
+                    }
+                    }
+                }
+            });
+        }
+
+        let mut by_lane: Vec<Vec<(f32, usize)>> = (0..k_batch).map(|_| Vec::new()).collect();
+        for (upos, &e) in union.iter().enumerate() {
+            for &tok_i in &users_per[upos] {
+                let rank = sel_per[tok_i].0.iter().position(|&x| x == e).unwrap();
+                let w = sel_per[tok_i].1[rank];
+                let off = (upos * k_batch + tok_i) * n_embd;
+                crate::obs::moe_obs_record(il, e, w, &partials[off..off + n_embd]);
+                by_lane[tok_i].push((w, off));
+            }
+        }
+
+        let colchunks = if k_batch >= 8 { 1 } else { 4 };
+        let cclen = (n_embd + colchunks - 1) / colchunks;
+        let mut litems: Vec<(usize, usize, usize)> = Vec::new();
+        for lane in 0..k_batch {
+            for cc in 0..colchunks {
+                litems.push((lane, cc * cclen, ((cc + 1) * cclen).min(n_embd)));
+            }
+        }
+        let blp = by_lane.as_ptr() as usize;
+        let partp = partials.as_ptr() as usize;
+        let optr = outs.as_mut_ptr() as usize;
+        let lip = litems.as_ptr() as usize;
+        crate::pool::parallel_for(litems.len(), 4096, move |s0, s1| {
+            for ii in s0..s1 {
+                let (lane, j0, j1) = unsafe { *(lip as *const (usize, usize, usize)).add(ii) };
+                let lpairs = unsafe { &*(blp as *const Vec<(f32, usize)>).add(lane) };
+                let outl = unsafe { &mut *(optr as *mut Vec<f32>).add(lane) };
+                let ob = unsafe { std::slice::from_raw_parts_mut(outl.as_mut_ptr(), n_embd) };
+                for &(w, off) in lpairs.iter() {
+                    let pb = unsafe { std::slice::from_raw_parts((partp + (off + j0) * 4) as *const f32, j1 - j0) };
+                    for (t, &v) in pb.iter().enumerate() {
+                        ob[j0 + t] += w * v;
+                    }
+                }
+            }
+        });
+    }
+
