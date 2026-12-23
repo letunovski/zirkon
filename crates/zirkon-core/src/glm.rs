@@ -2488,3 +2488,757 @@ impl<'a> Glm<'a> {
         });
     }
 
+    fn mm_expert_batch(&self, name: &str, e: usize, xs: &[&[f32]], rows: usize, cols: usize) -> Vec<Vec<f32>> {
+        let t = self.tinfo(name);
+        let raw = self.store.raw(t).unwrap();
+        let (bs, ts) = t.ty.block_shape().unwrap();
+        let per = rows * (cols / bs * ts);
+        let eraw = &raw[e * per..(e + 1) * per];
+        self.mm_batch_raw(eraw, t.ty, xs, rows, cols)
+    }
+
+    fn mm_head_batch(&self, name: &str, h: usize, xs: &[&[f32]], rows: usize, cols: usize) -> Vec<Vec<f32>> {
+        let t = self.tinfo(name);
+        let raw = self.store.raw(t).unwrap();
+        let (bs, ts) = t.ty.block_shape().unwrap();
+        let per = rows * (cols / bs * ts);
+        let hraw = &raw[h * per..(h + 1) * per];
+        self.mm_batch_raw(hraw, t.ty, xs, rows, cols)
+    }
+
+    fn mm_heads_fused(&self, name: &str, xs_full: &[&[f32]], nhead: usize, rows: usize, cols: usize) -> Vec<Vec<f32>> {
+        let t = self.tinfo(name);
+        let raw = self.store.raw(t).unwrap();
+        let (bs, ts) = t.ty.block_shape().unwrap();
+        let row_bytes = cols / bs * ts;
+        let per = rows * row_bytes;
+        let k = xs_full.len();
+        let q8k = matches!(t.ty, zirkon_gguf::GgmlType::Iq3Xxs | zirkon_gguf::GgmlType::Iq2S | zirkon_gguf::GgmlType::Iq3S | zirkon_gguf::GgmlType::Q5K | zirkon_gguf::GgmlType::Iq2Xxs | zirkon_gguf::GgmlType::Q4K | zirkon_gguf::GgmlType::Q6K | zirkon_gguf::GgmlType::Iq4Xs | zirkon_gguf::GgmlType::Q2K);
+
+        let y8_len = if q8k { cols / 256 * 292 } else { cols / 32 * 34 };
+        let mut y8s = vec![0u8; k * nhead * y8_len];
+        for i in 0..k {
+            for h in 0..nhead {
+                let xslice = &xs_full[i][h * cols..(h + 1) * cols];
+                let dst = &mut y8s[(i * nhead + h) * y8_len..(i * nhead + h + 1) * y8_len];
+                if q8k {
+                    crate::simd::quantize_q8_k(xslice, dst);
+                } else {
+                    crate::simd::quantize_q8_0(xslice, dst);
+                }
+            }
+        }
+        let mut outs = vec![0f32; k * nhead * rows];
+        let basep = raw.as_ptr() as usize;
+        let y8p = y8s.as_ptr() as usize;
+        let op = outs.as_mut_ptr() as usize;
+
+        crate::pool::parallel_for(nhead * rows, row_bytes * k.max(1), move |s0, s1| {
+            for item in s0..s1 {
+                let h = item / rows;
+                let r = item % rows;
+                let hbase = (basep + h * per) as *const u8;
+                let rb = unsafe { std::slice::from_raw_parts(hbase.add(r * row_bytes), row_bytes) };
+                let mut u0 = 0;
+                while u0 < k {
+                    let g = (k - u0).min(4);
+                    let mut yus: [&[u8]; 4] = [&[]; 4];
+                    for gi in 0..g {
+                        yus[gi] = unsafe { std::slice::from_raw_parts((y8p + ((u0 + gi) * nhead + h) * y8_len) as *const u8, y8_len) };
+                    }
+                    if q8k {
+                        let mut buf = [0f32; 4];
+                        crate::model::row_dot_shared(t.ty, rb, cols, &yus[..g], &mut buf[..g]);
+                        for gi in 0..g {
+                            unsafe {
+                                *(op as *mut f32).add(((u0 + gi) * nhead + h) * rows + r) = buf[gi];
+                            }
+                        }
+                    } else {
+                        for gi in 0..g {
+                            let v = crate::simd::matvec_row_fast(t.ty, rb, cols, yus[gi]);
+                            unsafe {
+                                *(op as *mut f32).add(((u0 + gi) * nhead + h) * rows + r) = v;
+                            }
+                        }
+                    }
+                    u0 += g;
+                }
+            }
+        });
+        let mut outv: Vec<Vec<f32>> = Vec::with_capacity(k);
+        for i in 0..k {
+            let mut v = vec![0f32; nhead * rows];
+            v.copy_from_slice(&outs[i * nhead * rows..(i + 1) * nhead * rows]);
+            outv.push(v);
+        }
+        outv
+    }
+
+    pub fn step_batch(
+        &self,
+        toks: &[u32],
+        state: &mut GlmState,
+        dsa: &mut [DsaCache],
+        threads: usize,
+    ) -> Vec<Vec<f32>> {
+        let cfg = &self.cfg;
+        let n_embd = cfg.n_embd;
+        let k_batch = toks.len();
+        assert!(k_batch >= 1 && k_batch <= 8);
+        let mut streams_k: Vec<Vec<Vec<f32>>> = Vec::with_capacity(k_batch);
+        for &t in toks {
+            let x = prof!(0, self.embed(t));
+            let ss: Vec<Vec<f32>> = (0..cfg.hc).map(|_| x.clone()).collect();
+            streams_k.push(ss);
+        }
+
+        for il in 0..cfg.n_layer {
+
+            let hcs = prof!(1, self.hc_mix_batch(&streams_k, il, "attn"));
+            let an = self.f32w(&format!("blk.{il}.attn_norm.weight"));
+            let mut xins: Vec<Vec<f32>> = Vec::with_capacity(k_batch);
+            let mut posts = Vec::with_capacity(k_batch);
+            let mut combs = Vec::with_capacity(k_batch);
+            for (cur, post, comb) in hcs {
+                xins.push(rms_norm(&cur, &an, cfg.rms_eps));
+                posts.push(post);
+                combs.push(comb);
+            }
+            let attn_outs: Vec<Vec<f32>> = if cfg.is_dsa(il) {
+                prof!(3, self.dsa_step_batch(&xins, il, dsa, threads))
+            } else {
+                prof!(2, self.kda_step_batch(&xins, il, state, threads))
+            };
+            for i in 0..k_batch {
+                let ns = prof!(8, hc_post(&attn_outs[i], &streams_k[i], &posts[i], &combs[i], cfg.hc));
+                for (d, v) in streams_k[i].iter_mut().zip(ns) {
+                    *d = v;
+                }
+            }
+
+            let hcs2 = prof!(4, self.hc_mix_batch(&streams_k, il, "ffn"));
+            let fnw = self.f32w(&format!("blk.{il}.ffn_norm.weight"));
+            let mut xins2: Vec<Vec<f32>> = Vec::with_capacity(k_batch);
+            let mut posts2 = Vec::with_capacity(k_batch);
+            let mut combs2 = Vec::with_capacity(k_batch);
+            for (cur, post, comb) in hcs2 {
+                xins2.push(rms_norm(&cur, &fnw, cfg.rms_eps));
+                posts2.push(post);
+                combs2.push(comb);
+            }
+            let ffn_outs: Vec<Vec<f32>> = if il < cfg.n_dense_lead {
+                prof!(5, self.dense_ffn_batch(&xins2, il, threads))
+            } else {
+                prof!(6, self.moe_ffn_batch(&xins2, il, threads))
+            };
+            for i in 0..k_batch {
+                let ns = prof!(8, hc_post(&ffn_outs[i], &streams_k[i], &posts2[i], &combs2[i], cfg.hc));
+                for (d, v) in streams_k[i].iter_mut().zip(ns) {
+                    *d = v;
+                }
+            }
+        }
+
+        let onorm = self.f32w("output_norm.weight");
+        state.batch_xns.clear();
+        let mut xns: Vec<Vec<f32>> = Vec::with_capacity(k_batch);
+        for i in 0..k_batch {
+            let mut x = vec![0f32; n_embd];
+            for s in streams_k[i].iter() {
+                for j in 0..n_embd {
+                    x[j] += s[j];
+                }
+            }
+            for v in x.iter_mut() {
+                *v /= cfg.hc as f32;
+            }
+            let xn = rms_norm(&x, &onorm, cfg.rms_eps);
+            state.batch_xns.push(if postnorm_h() { xn.clone() } else { x });
+            xns.push(xn);
+        }
+        state.h_nextn = state.batch_xns[k_batch - 1].clone();
+        state.pos += k_batch;
+        let xrefs: Vec<&[f32]> = xns.iter().map(|v| &v[..]).collect();
+        prof!(7, self.mm_batch("output.weight", &xrefs, cfg.vocab, n_embd))
+    }
+
+    fn dense_ffn_batch(&self, xs: &[Vec<f32>], il: usize, threads: usize) -> Vec<Vec<f32>> {
+        let cfg = &self.cfg;
+        let xrefs: Vec<&[f32]> = xs.iter().map(|v| &v[..]).collect();
+        let gates = prof_detail!(6, self.mm_batch(&format!("blk.{il}.ffn_gate.weight"), &xrefs, cfg.dense_ff, cfg.n_embd));
+        let ups = prof_detail!(6, self.mm_batch(&format!("blk.{il}.ffn_up.weight"), &xrefs, cfg.dense_ff, cfg.n_embd));
+        let slim = cfg.clamp_shexp.get(il).copied().unwrap_or(0.0);
+        let mut hids: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
+        for i in 0..xs.len() {
+            let mut h = vec![0f32; cfg.dense_ff];
+            prof_detail!(7, {
+                for j in 0..cfg.dense_ff {
+                    h[j] = swiglu_clamp(gates[i][j], ups[i][j], slim);
+                }
+            });
+            hids.push(h);
+        }
+        let hrefs: Vec<&[f32]> = hids.iter().map(|v| &v[..]).collect();
+        let _ = threads;
+        prof_detail!(6, self.mm_batch(&format!("blk.{il}.ffn_down.weight"), &hrefs, cfg.n_embd, cfg.dense_ff))
+    }
+
+    fn moe_ffn_batch(&self, xs: &[Vec<f32>], il: usize, threads: usize) -> Vec<Vec<f32>> {
+        let cfg = &self.cfg;
+        let k_batch = xs.len();
+        let xrefs: Vec<&[f32]> = xs.iter().map(|v| &v[..]).collect();
+        let logits_b = prof_detail!(8, self.mm_batch(&format!("blk.{il}.ffn_gate_inp.weight"), &xrefs, cfg.n_expert, cfg.n_embd));
+        let bias = self.f32w(&format!("blk.{il}.exp_probs_b.bias"));
+        let mut sel_per: Vec<(Vec<usize>, Vec<f32>)> = Vec::with_capacity(k_batch);
+        for i in 0..k_batch {
+            let probs: Vec<f32> = logits_b[i].iter().map(|&v| sigmoid(v)).collect();
+            let mut sel: Vec<usize> = (0..cfg.n_expert).collect();
+            sel.sort_by(|&a, &b| (probs[b] + bias[b]).partial_cmp(&(probs[a] + bias[a])).unwrap());
+            let topk = sel[..Self::topk_override(cfg.n_expert_used)].to_vec();
+            let wsum: f32 = topk.iter().map(|&e| probs[e]).sum();
+            let ws: Vec<f32> = topk.iter().map(|&e| probs[e] / wsum * cfg.expert_scale).collect();
+            sel_per.push((topk, ws));
+        }
+        let mut union: Vec<usize> = Vec::new();
+        for (topk, _) in &sel_per {
+            for &e in topk {
+                if !union.contains(&e) {
+                    union.push(e);
+                }
+            }
+        }
+        let n_ff = cfg.expert_ff;
+        let mut outs: Vec<Vec<f32>> = (0..k_batch).map(|_| vec![0f32; cfg.n_embd]).collect();
+        let lim = cfg.clamp_exp.get(il).copied().unwrap_or(0.0);
+        if std::env::var("ZK_MOE_STATS").is_ok() && k_batch > 1 {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static UNION_SUM: AtomicUsize = AtomicUsize::new(0);
+            static IDEAL_SUM: AtomicUsize = AtomicUsize::new(0);
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+            UNION_SUM.fetch_add(union.len(), Ordering::Relaxed);
+            IDEAL_SUM.fetch_add(k_batch * cfg.n_expert_used, Ordering::Relaxed);
+            let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n % 200 == 0 {
+                let us = UNION_SUM.load(Ordering::Relaxed) as f64;
+                let is_ = IDEAL_SUM.load(Ordering::Relaxed) as f64;
+                eprintln!("MOE_STATS union/ideal = {:.3} ({} calls) - traffic ratio vs sequential", us / is_, n);
+            }
+        }
+        let use_wide = std::env::var("ZK_NO_EXPERT_PAR").is_err() && threads > 1;
+        if use_wide {
+            self.moe_experts_wide(&union, &sel_per, xs, &mut outs, il, lim, threads);
+        } else {
+        for &e in &union {
+            let users: Vec<usize> = (0..k_batch).filter(|&i| sel_per[i].0.contains(&e)).collect();
+            if users.is_empty() {
+                continue;
+            }
+            let xu: Vec<&[f32]> = users.iter().map(|&i| &xs[i][..]).collect();
+            let gates = prof_detail!(9, self.mm_expert_batch(&format!("blk.{il}.ffn_gate_exps.weight"), e, &xu, n_ff, cfg.n_embd));
+            let ups = prof_detail!(9, self.mm_expert_batch(&format!("blk.{il}.ffn_up_exps.weight"), e, &xu, n_ff, cfg.n_embd));
+            let mut hids: Vec<Vec<f32>> = Vec::with_capacity(users.len());
+            for u in 0..users.len() {
+                let mut h = vec![0f32; n_ff];
+                for j in 0..n_ff {
+                    h[j] = swiglu_clamp(gates[u][j], ups[u][j], lim);
+                }
+                hids.push(h);
+            }
+            let hrefs: Vec<&[f32]> = hids.iter().map(|v| &v[..]).collect();
+            let downs = prof_detail!(9, self.mm_expert_batch(&format!("blk.{il}.ffn_down_exps.weight"), e, &hrefs, cfg.n_embd, n_ff));
+            for (u, &tok_i) in users.iter().enumerate() {
+                let rank = sel_per[tok_i].0.iter().position(|&x| x == e).unwrap();
+                let w = sel_per[tok_i].1[rank];
+                crate::obs::moe_obs_record(il, e, w, &downs[u]);
+                for j in 0..cfg.n_embd {
+                    outs[tok_i][j] += w * downs[u][j];
+                }
+            }
+        }
+        }
+        let sg = prof_detail!(11, self.mm_batch(&format!("blk.{il}.ffn_gate_shexp.weight"), &xrefs, n_ff, cfg.n_embd));
+        let su = prof_detail!(11, self.mm_batch(&format!("blk.{il}.ffn_up_shexp.weight"), &xrefs, n_ff, cfg.n_embd));
+        let slim = cfg.clamp_shexp.get(il).copied().unwrap_or(0.0);
+        let mut shs: Vec<Vec<f32>> = Vec::with_capacity(k_batch);
+        for i in 0..k_batch {
+            let mut sh = vec![0f32; n_ff];
+            for j in 0..n_ff {
+                sh[j] = swiglu_clamp(sg[i][j], su[i][j], slim);
+            }
+            shs.push(sh);
+        }
+        let shrefs: Vec<&[f32]> = shs.iter().map(|v| &v[..]).collect();
+        let sds = prof_detail!(11, self.mm_batch(&format!("blk.{il}.ffn_down_shexp.weight"), &shrefs, cfg.n_embd, n_ff));
+        for i in 0..k_batch {
+            for j in 0..cfg.n_embd {
+                outs[i][j] += sds[i][j];
+            }
+        }
+        outs
+    }
+
+    fn kda_step_batch(&self, xs: &[Vec<f32>], il: usize, state: &mut GlmState, threads: usize) -> Vec<Vec<f32>> {
+        let cfg = &self.cfg;
+        let d_inner = cfg.d_inner();
+        let hd = cfg.head_dim;
+        let nh = cfg.n_head;
+        let k_batch = xs.len();
+        let xrefs: Vec<&[f32]> = xs.iter().map(|v| &v[..]).collect();
+
+        let fused = prof_detail!(1, self.mm_batch_fused(&[
+            (&format!("blk.{il}.attn_q.weight"), d_inner),
+            (&format!("blk.{il}.attn_k.weight"), d_inner),
+            (&format!("blk.{il}.attn_v.weight"), d_inner),
+            (&format!("blk.{il}.ssm_f_a.weight"), hd),
+            (&format!("blk.{il}.ssm_beta.weight"), nh),
+            (&format!("blk.{il}.ssm_g_a.weight"), hd),
+        ], &xrefs, cfg.n_embd));
+        let mut fi = fused.into_iter();
+        let qps = fi.next().unwrap();
+        let kps = fi.next().unwrap();
+        let vps = fi.next().unwrap();
+        let fas = fi.next().unwrap();
+        let betas = fi.next().unwrap();
+        let gas = fi.next().unwrap();
+        let farefs: Vec<&[f32]> = fas.iter().map(|v| &v[..]).collect();
+        let garefs: Vec<&[f32]> = gas.iter().map(|v| &v[..]).collect();
+        let fused2 = prof_detail!(1, self.mm_batch_fused_multi(&[
+            (&format!("blk.{il}.ssm_f_b.weight"), d_inner, &farefs, hd),
+            (&format!("blk.{il}.ssm_g_b.weight"), d_inner, &garefs, hd),
+        ]));
+        let mut f2i = fused2.into_iter();
+        let g1s = f2i.next().unwrap();
+        let g2s = f2i.next().unwrap();
+
+        let cw_q = self.f32w(&format!("blk.{il}.ssm_conv1d_q.weight"));
+        let cw_k = self.f32w(&format!("blk.{il}.ssm_conv1d_k.weight"));
+        let cw_v = self.f32w(&format!("blk.{il}.ssm_conv1d_v.weight"));
+        let dtb = self.f32w(&format!("blk.{il}.ssm_dt.bias"));
+        let ssm_a = self.f32w(&format!("blk.{il}.ssm_a"));
+        let onorm = self.f32w(&format!("blk.{il}.ssm_norm.weight"));
+
+        if state.capture_scan_inputs {
+            let si = &mut state.scan_inputs[il];
+            si.clear();
+            for i in 0..k_batch {
+                si.push(KdaScanInput {
+                    qp: qps[i].clone(),
+                    kp: kps[i].clone(),
+                    vp: vps[i].clone(),
+                    g1pre: g1s[i].clone(),
+                    beta_pre: betas[i].clone(),
+                });
+            }
+        }
+        let mut gateds: Vec<Vec<f32>> = Vec::with_capacity(k_batch);
+        for i in 0..k_batch {
+            let mut q = conv1d_step(&mut state.conv_q[il], &qps[i], &cw_q, cfg.d_conv);
+            let mut kk = conv1d_step(&mut state.conv_k[il], &kps[i], &cw_k, cfg.d_conv);
+            let v = conv1d_step(&mut state.conv_v[il], &vps[i], &cw_v, cfg.d_conv);
+            let mut g1 = g1s[i].clone();
+            for j in 0..d_inner {
+                g1[j] += dtb[j];
+            }
+            for h in 0..nh {
+                let a = ssm_a[h];
+                for j in 0..hd {
+                    let idx = h * hd + j;
+                    g1[idx] = sigmoid(-(g1[idx] * a)) * cfg.gate_lower_bound;
+                }
+            }
+            let mut beta = betas[i].clone();
+            for b in beta.iter_mut() {
+                *b = sigmoid(*b);
+            }
+            l2_norm_head(&mut q, hd, 1e-6);
+            l2_norm_head(&mut kk, hd, 1e-6);
+            let mut scan_out = vec![0f32; d_inner];
+            prof_detail!(2, kda_step_threaded(&mut state.ssm[il], &q, &kk, &v, &g1, &beta, nh, hd, &mut scan_out, threads));
+            let g2 = &g2s[i];
+            let mut gated = vec![0f32; d_inner];
+            for h in 0..nh {
+                let seg = &scan_out[h * hd..(h + 1) * hd];
+                let n = rms_norm(seg, &onorm, cfg.rms_eps);
+                for j in 0..hd {
+                    let idx = h * hd + j;
+                    gated[idx] = n[j] * sigmoid(g2[idx]);
+                }
+            }
+            gateds.push(gated);
+        }
+        let grefs: Vec<&[f32]> = gateds.iter().map(|v| &v[..]).collect();
+        self.mm_batch(&format!("blk.{il}.attn_output.weight"), &grefs, cfg.n_embd, d_inner)
+    }
+
+    fn dsa_step_batch(&self, xs: &[Vec<f32>], il: usize, dsa: &mut [DsaCache], threads: usize) -> Vec<Vec<f32>> {
+        let _ = threads;
+        let preps = self.dsa_prepare_batch(xs, il);
+        let base = dsa[il].latents.len();
+        {
+            let cache = &mut dsa[il];
+            for prep in &preps {
+                self.dsa_append(il, cache, prep);
+            }
+        }
+        let cache_ref = &dsa[il];
+        let caches = vec![cache_ref; preps.len()];
+        let end_lens: Vec<usize> = (0..preps.len()).map(|i| base + i + 1).collect();
+        self.dsa_finish_batch(&preps, il, &caches, &end_lens)
+    }
+
+    fn dsa_step_ms(&self, xs: &[Vec<f32>], il: usize, lanes: &mut [&mut MsState], threads: usize) -> Vec<Vec<f32>> {
+        let _ = threads;
+        let preps = self.dsa_prepare_batch(xs, il);
+        let mut end_lens = Vec::with_capacity(preps.len());
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            end_lens.push(lane.dsa[il].latents.len() + 1);
+            self.dsa_append(il, &mut lane.dsa[il], &preps[i]);
+        }
+        let caches: Vec<&DsaCache> = lanes.iter().map(|lane| &lane.dsa[il]).collect();
+        self.dsa_finish_batch(&preps, il, &caches, &end_lens)
+    }
+
+    pub fn kda_replay_position(&self, il: usize, input: &KdaScanInput, state: &mut GlmState, threads: usize) {
+        let cfg = &self.cfg;
+        let d_inner = cfg.d_inner();
+        let hd = cfg.head_dim;
+        let nh = cfg.n_head;
+        let cw_q = self.f32w(&format!("blk.{il}.ssm_conv1d_q.weight"));
+        let cw_k = self.f32w(&format!("blk.{il}.ssm_conv1d_k.weight"));
+        let cw_v = self.f32w(&format!("blk.{il}.ssm_conv1d_v.weight"));
+        let dtb = self.f32w(&format!("blk.{il}.ssm_dt.bias"));
+        let ssm_a = self.f32w(&format!("blk.{il}.ssm_a"));
+        let mut q = conv1d_step(&mut state.conv_q[il], &input.qp, &cw_q, cfg.d_conv);
+        let mut kk = conv1d_step(&mut state.conv_k[il], &input.kp, &cw_k, cfg.d_conv);
+        let v = conv1d_step(&mut state.conv_v[il], &input.vp, &cw_v, cfg.d_conv);
+        let mut g1 = input.g1pre.clone();
+        for j in 0..d_inner {
+            g1[j] += dtb[j];
+        }
+        for h in 0..nh {
+            let a = ssm_a[h];
+            for j in 0..hd {
+                let idx = h * hd + j;
+                g1[idx] = sigmoid(-(g1[idx] * a)) * cfg.gate_lower_bound;
+            }
+        }
+        let mut beta = input.beta_pre.clone();
+        for b in beta.iter_mut() {
+            *b = sigmoid(*b);
+        }
+        l2_norm_head(&mut q, hd, 1e-6);
+        l2_norm_head(&mut kk, hd, 1e-6);
+        let mut scan_out = vec![0f32; d_inner];
+        prof_detail!(2, kda_step_threaded(&mut state.ssm[il], &q, &kk, &v, &g1, &beta, nh, hd, &mut scan_out, threads));
+    }
+}
+
+pub struct MsState {
+    pub glm: GlmState,
+    pub dsa: Vec<DsaCache>,
+}
+
+impl MsState {
+    pub fn new(cfg: &GlmConfig) -> Self {
+        MsState {
+            glm: GlmState::new(cfg),
+            dsa: (0..cfg.n_layer).map(|_| DsaCache::new()).collect(),
+        }
+    }
+}
+
+impl<'a> Glm<'a> {
+
+    pub fn step_ms(&self, toks: &[u32], lanes: &mut [&mut MsState], threads: usize) -> Vec<Vec<f32>> {
+        let cfg = &self.cfg;
+        let n_embd = cfg.n_embd;
+        let k_batch = toks.len();
+        assert!(k_batch >= 1 && k_batch <= 32);
+        assert_eq!(lanes.len(), k_batch);
+        let mut streams_k: Vec<Vec<Vec<f32>>> = Vec::with_capacity(k_batch);
+        for &t in toks {
+            let x = prof!(0, self.embed(t));
+            let ss: Vec<Vec<f32>> = (0..cfg.hc).map(|_| x.clone()).collect();
+            streams_k.push(ss);
+        }
+
+        for il in 0..cfg.n_layer {
+
+            let hcs = prof!(1, self.hc_mix_batch(&streams_k, il, "attn"));
+            let an = self.f32w(&format!("blk.{il}.attn_norm.weight"));
+            let mut xins: Vec<Vec<f32>> = Vec::with_capacity(k_batch);
+            let mut posts = Vec::with_capacity(k_batch);
+            let mut combs = Vec::with_capacity(k_batch);
+            for (cur, post, comb) in hcs {
+                xins.push(rms_norm(&cur, &an, cfg.rms_eps));
+                posts.push(post);
+                combs.push(comb);
+            }
+            let attn_outs: Vec<Vec<f32>> = if cfg.is_dsa(il) {
+                prof!(3, self.dsa_step_ms(&xins, il, lanes, threads))
+            } else {
+                prof!(2, self.kda_step_ms(&xins, il, lanes, threads))
+            };
+            for i in 0..k_batch {
+                let ns = prof!(8, hc_post(&attn_outs[i], &streams_k[i], &posts[i], &combs[i], cfg.hc));
+                for (d, v) in streams_k[i].iter_mut().zip(ns) {
+                    *d = v;
+                }
+            }
+
+            let hcs2 = prof!(4, self.hc_mix_batch(&streams_k, il, "ffn"));
+            let fnw = self.f32w(&format!("blk.{il}.ffn_norm.weight"));
+            let mut xins2: Vec<Vec<f32>> = Vec::with_capacity(k_batch);
+            let mut posts2 = Vec::with_capacity(k_batch);
+            let mut combs2 = Vec::with_capacity(k_batch);
+            for (cur, post, comb) in hcs2 {
+                xins2.push(rms_norm(&cur, &fnw, cfg.rms_eps));
+                posts2.push(post);
+                combs2.push(comb);
+            }
+            let ffn_outs: Vec<Vec<f32>> = if il < cfg.n_dense_lead {
+                prof!(5, self.dense_ffn_batch(&xins2, il, threads))
+            } else {
+                prof!(6, self.moe_ffn_batch(&xins2, il, threads))
+            };
+            for i in 0..k_batch {
+                let ns = prof!(8, hc_post(&ffn_outs[i], &streams_k[i], &posts2[i], &combs2[i], cfg.hc));
+                for (d, v) in streams_k[i].iter_mut().zip(ns) {
+                    *d = v;
+                }
+            }
+        }
+
+        let onorm = self.f32w("output_norm.weight");
+        let mut xns: Vec<Vec<f32>> = Vec::with_capacity(k_batch);
+        let mut pre_post: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(k_batch);
+        for i in 0..k_batch {
+            let mut x = vec![0f32; n_embd];
+            for s in streams_k[i].iter() {
+                for j in 0..n_embd {
+                    x[j] += s[j];
+                }
+            }
+            for v in x.iter_mut() {
+                *v /= cfg.hc as f32;
+            }
+            let xn = rms_norm(&x, &onorm, cfg.rms_eps);
+            pre_post.push((x, xn.clone()));
+            xns.push(xn);
+        }
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            let (x, xn) = &pre_post[i];
+            lane.glm.h_nextn = if postnorm_h() { xn.clone() } else { x.clone() };
+            lane.glm.pos += 1;
+        }
+        let xrefs: Vec<&[f32]> = xns.iter().map(|v| &v[..]).collect();
+        prof!(7, self.mm_batch("output.weight", &xrefs, cfg.vocab, n_embd))
+    }
+
+    fn kda_step_ms(&self, xs: &[Vec<f32>], il: usize, lanes: &mut [&mut MsState], threads: usize) -> Vec<Vec<f32>> {
+        let cfg = &self.cfg;
+        let d_inner = cfg.d_inner();
+        let hd = cfg.head_dim;
+        let nh = cfg.n_head;
+        let k_batch = xs.len();
+        let xrefs: Vec<&[f32]> = xs.iter().map(|v| &v[..]).collect();
+
+        let fused = prof_detail!(1, self.mm_batch_fused(&[
+            (&format!("blk.{il}.attn_q.weight"), d_inner),
+            (&format!("blk.{il}.attn_k.weight"), d_inner),
+            (&format!("blk.{il}.attn_v.weight"), d_inner),
+            (&format!("blk.{il}.ssm_f_a.weight"), hd),
+            (&format!("blk.{il}.ssm_beta.weight"), nh),
+            (&format!("blk.{il}.ssm_g_a.weight"), hd),
+        ], &xrefs, cfg.n_embd));
+        let mut fi = fused.into_iter();
+        let qps = fi.next().unwrap();
+        let kps = fi.next().unwrap();
+        let vps = fi.next().unwrap();
+        let fas = fi.next().unwrap();
+        let betas = fi.next().unwrap();
+        let gas = fi.next().unwrap();
+        let farefs: Vec<&[f32]> = fas.iter().map(|v| &v[..]).collect();
+        let garefs: Vec<&[f32]> = gas.iter().map(|v| &v[..]).collect();
+        let fused2 = prof_detail!(1, self.mm_batch_fused_multi(&[
+            (&format!("blk.{il}.ssm_f_b.weight"), d_inner, &farefs, hd),
+            (&format!("blk.{il}.ssm_g_b.weight"), d_inner, &garefs, hd),
+        ]));
+        let mut f2i = fused2.into_iter();
+        let g1s = f2i.next().unwrap();
+        let g2s = f2i.next().unwrap();
+
+        let cw_q = self.f32w(&format!("blk.{il}.ssm_conv1d_q.weight"));
+        let cw_k = self.f32w(&format!("blk.{il}.ssm_conv1d_k.weight"));
+        let cw_v = self.f32w(&format!("blk.{il}.ssm_conv1d_v.weight"));
+        let dtb = self.f32w(&format!("blk.{il}.ssm_dt.bias"));
+        let ssm_a = self.f32w(&format!("blk.{il}.ssm_a"));
+        let onorm = self.f32w(&format!("blk.{il}.ssm_norm.weight"));
+
+        let mut qs: Vec<Vec<f32>> = (0..k_batch).map(|_| Vec::new()).collect();
+        let mut kks: Vec<Vec<f32>> = (0..k_batch).map(|_| Vec::new()).collect();
+        let mut vvs: Vec<Vec<f32>> = (0..k_batch).map(|_| Vec::new()).collect();
+        let mut g1v: Vec<Vec<f32>> = (0..k_batch).map(|_| Vec::new()).collect();
+        let mut bts: Vec<Vec<f32>> = (0..k_batch).map(|_| Vec::new()).collect();
+        let mut ssm_ptrs: Vec<usize> = vec![0usize; k_batch];
+        {
+            let qp = qs.as_mut_ptr() as usize;
+            let kp = kks.as_mut_ptr() as usize;
+            let vp = vvs.as_mut_ptr() as usize;
+            let gp = g1v.as_mut_ptr() as usize;
+            let bp = bts.as_mut_ptr() as usize;
+            let sp = ssm_ptrs.as_mut_ptr() as usize;
+            let qps = &qps;
+            let kps = &kps;
+            let vps = &vps;
+            let g1s = &g1s;
+            let betas = &betas;
+            let lanes_ptr = lanes.as_mut_ptr() as usize;
+            crate::pool::parallel_for(k_batch, 1, move |s0, s1| {
+                for i in s0..s1 {
+                    let lane = unsafe { &mut *(lanes_ptr as *mut &mut MsState).add(i) };
+                    let st = &mut lane.glm;
+                    let mut q = conv1d_step(&mut st.conv_q[il], &qps[i], &cw_q, cfg.d_conv);
+                    let mut kk = conv1d_step(&mut st.conv_k[il], &kps[i], &cw_k, cfg.d_conv);
+                    let v = conv1d_step(&mut st.conv_v[il], &vps[i], &cw_v, cfg.d_conv);
+                    let mut g1 = g1s[i].clone();
+                    for j in 0..d_inner {
+                        g1[j] += dtb[j];
+                    }
+                    for h in 0..nh {
+                        let a = ssm_a[h];
+                        for j in 0..hd {
+                            let idx = h * hd + j;
+                            g1[idx] = sigmoid(-(g1[idx] * a)) * cfg.gate_lower_bound;
+                        }
+                    }
+                    let mut beta = betas[i].clone();
+                    for b in beta.iter_mut() {
+                        *b = sigmoid(*b);
+                    }
+                    l2_norm_head(&mut q, hd, 1e-6);
+                    l2_norm_head(&mut kk, hd, 1e-6);
+                    unsafe {
+                        *(sp as *mut usize).add(i) = st.ssm[il].as_mut_ptr() as usize;
+                        *(qp as *mut Vec<f32>).add(i) = q;
+                        *(kp as *mut Vec<f32>).add(i) = kk;
+                        *(vp as *mut Vec<f32>).add(i) = v;
+                        *(gp as *mut Vec<f32>).add(i) = g1;
+                        *(bp as *mut Vec<f32>).add(i) = beta;
+                    }
+                }
+            });
+        }
+
+        let mut scan_outs = vec![0f32; k_batch * d_inner];
+        {
+            let qp: Vec<usize> = qs.iter().map(|v| v.as_ptr() as usize).collect();
+            let kp: Vec<usize> = kks.iter().map(|v| v.as_ptr() as usize).collect();
+            let vp: Vec<usize> = vvs.iter().map(|v| v.as_ptr() as usize).collect();
+            let gp: Vec<usize> = g1v.iter().map(|v| v.as_ptr() as usize).collect();
+            let bp: Vec<usize> = bts.iter().map(|v| v.as_ptr() as usize).collect();
+            let sop = scan_outs.as_mut_ptr() as usize;
+            let spp = ssm_ptrs.clone();
+            let per_head = hd * hd * 4 * 3;
+            prof_detail!(2, {
+                crate::pool::parallel_for(k_batch * nh, per_head, move |s0, s1| {
+                    for idx in s0..s1 {
+                        let lane = idx / nh;
+                        let h = idx % nh;
+                        let state = unsafe { std::slice::from_raw_parts_mut(spp[lane] as *mut f32, nh * hd * hd) };
+                        let q = unsafe { std::slice::from_raw_parts(qp[lane] as *const f32, d_inner) };
+                        let kk = unsafe { std::slice::from_raw_parts(kp[lane] as *const f32, d_inner) };
+                        let v = unsafe { std::slice::from_raw_parts(vp[lane] as *const f32, d_inner) };
+                        let g = unsafe { std::slice::from_raw_parts(gp[lane] as *const f32, d_inner) };
+                        let b = unsafe { std::slice::from_raw_parts(bp[lane] as *const f32, nh) };
+                        let out = unsafe { std::slice::from_raw_parts_mut((sop + lane * d_inner * 4) as *mut f32, d_inner) };
+                        kda_step_range(state, q, kk, v, g, b, nh, hd, out, h, h + 1);
+                    }
+                });
+            });
+        }
+
+        let mut gateds: Vec<Vec<f32>> = (0..k_batch).map(|_| Vec::new()).collect();
+        {
+            let gtp = gateds.as_mut_ptr() as usize;
+            let sop = scan_outs.as_ptr() as usize;
+            let g2p: Vec<usize> = g2s.iter().map(|v| v.as_ptr() as usize).collect();
+            let onormp = onorm.as_ptr() as usize;
+            crate::pool::parallel_for(k_batch, 1, move |s0, s1| {
+                for i in s0..s1 {
+                    let scan_out = unsafe { std::slice::from_raw_parts((sop + i * d_inner * 4) as *const f32, d_inner) };
+                    let g2 = unsafe { std::slice::from_raw_parts(g2p[i] as *const f32, d_inner) };
+                    let onorm = unsafe { std::slice::from_raw_parts(onormp as *const f32, d_inner) };
+                    let mut gated = vec![0f32; d_inner];
+                    for h in 0..nh {
+                        let seg = &scan_out[h * hd..(h + 1) * hd];
+                        let n = rms_norm(seg, onorm, cfg.rms_eps);
+                        for j in 0..hd {
+                            let idx = h * hd + j;
+                            gated[idx] = n[j] * sigmoid(g2[idx]);
+                        }
+                    }
+                    unsafe { *(gtp as *mut Vec<f32>).add(i) = gated };
+                }
+            });
+        }
+        let grefs: Vec<&[f32]> = gateds.iter().map(|v| &v[..]).collect();
+        self.mm_batch(&format!("blk.{il}.attn_output.weight"), &grefs, cfg.n_embd, d_inner)
+    }
+}
+
+pub struct GlmCheckpoint {
+    conv_q: Vec<Vec<f32>>,
+    conv_k: Vec<Vec<f32>>,
+    conv_v: Vec<Vec<f32>>,
+    ssm: Vec<Vec<f32>>,
+    pos: usize,
+    h_nextn: Vec<f32>,
+    dsa_lens: Vec<(usize, usize, usize, usize)>,
+}
+
+impl GlmState {
+    pub fn checkpoint(&self, dsa: &[DsaCache]) -> GlmCheckpoint {
+        GlmCheckpoint {
+            conv_q: self.conv_q.clone(),
+            conv_k: self.conv_k.clone(),
+            conv_v: self.conv_v.clone(),
+            ssm: self.ssm.clone(),
+            pos: self.pos,
+            h_nextn: self.h_nextn.clone(),
+            dsa_lens: dsa.iter().map(|c| (c.latents.len(), c.ik.len(), c.ig.len(), c.pooled.len())).collect(),
+        }
+    }
+
+    pub fn restore(&mut self, ckpt: &GlmCheckpoint, dsa: &mut [DsaCache]) {
+        self.restore_dsa_keep(ckpt, dsa, 0);
+    }
+
+    pub fn restore_dsa_keep(&mut self, ckpt: &GlmCheckpoint, dsa: &mut [DsaCache], keep_extra: usize) {
+        self.conv_q.clone_from(&ckpt.conv_q);
+        self.conv_k.clone_from(&ckpt.conv_k);
+        self.conv_v.clone_from(&ckpt.conv_v);
+        self.ssm.clone_from(&ckpt.ssm);
+        self.pos = ckpt.pos;
+        self.h_nextn.clone_from(&ckpt.h_nextn);
+        for (c, &(nl, ni, ng, _np)) in dsa.iter_mut().zip(ckpt.dsa_lens.iter()) {
+            c.latents.truncate(nl + keep_extra);
+            c.ik.truncate(ni + keep_extra);
+            c.ig.truncate(ng + keep_extra);
+
+            c.pooled.truncate((nl + keep_extra) / 4);
+        }
+    }
+}
+
+impl DsaCache {
+
+    pub fn truncate_all(&mut self, len: usize) {
+        self.latents.truncate(len);
+        self.ik.truncate(len);
+        self.ig.truncate(len);
+
+        self.pooled.truncate(len / 4);
+    }
+}
