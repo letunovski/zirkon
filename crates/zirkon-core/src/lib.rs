@@ -5,6 +5,7 @@ pub mod ptqtp;
 pub mod bw;
 pub mod dequant;
 pub mod glm;
+pub mod glmtok;
 pub mod iq2dot;
 pub mod model;
 pub mod ops;
